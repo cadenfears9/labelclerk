@@ -1,0 +1,10 @@
+data/raw
+data/keys.db
+data/waitlist.db
+data/*.log
+logs
+reports
+tests
+.git
+**/__pycache__
+README.md

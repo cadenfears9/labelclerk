@@ -1,0 +1,14 @@
+data/
+logs/
+reports/
+*.db
+*.db-journal
+*.log
+.env
+.env.*
+fly.toml
+.venv*/
+__pycache__/
+*.pyc
+node_modules/
+site/public/

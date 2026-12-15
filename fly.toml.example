@@ -1,0 +1,24 @@
+# fly.toml.example: NOT deployed. Rename to fly.toml when you are ready to deploy.
+app = "CHANGE-ME"
+primary_region = "ord"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "8080"
+  QUIET = "1"
+  KEYS_DB = "/app/state/keys.db"
+  WAITLIST_DB = "/app/state/waitlist.db"
+
+[mounts]
+  source = "appdata"
+  destination = "/app/state"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
