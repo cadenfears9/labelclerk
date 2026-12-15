@@ -1,7 +1,7 @@
 """MCP server (JSON-RPC 2.0) for the FDA inventories. Transports: Streamable HTTP (mounted at /mcp by fdaapi.server) and stdio.
 stdio:  python3 -m fdaapi.mcp
 """
-import json, sys
+import json, os, sys, urllib.error, urllib.parse, urllib.request
 from . import store, brand
 
 SERVER_INFO = {"name": brand.SLUG, "title": brand.NAME + ": FDA food ingredient & packaging inventories (unofficial)", "version": "0.3.0"}
@@ -12,8 +12,19 @@ INSTRUCTIONS = (brand.NAME + ". Read-only access to 18 public U.S. FDA food ingr
 RO = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
 
+# Dataset names used in tool schemas when there is no local database (e.g. a fresh clone run in a directory listing or sandbox).
+FALLBACK_DATASETS = ["AnimalCellCultureFoods", "CEDI", "ColorAdditives", "ENV-FCN", "FAP-CAP", "FCN", "FCN-no-longer-effective", "FinalRules",
+                     "FoodSubstances", "GRASNotices", "GenomeEditedPlants", "IndirectAdditives", "NewPlantVarietyConsultations",
+                     "NewProteinConsultations", "Postmarket", "RecycledPlastics", "SCOGS", "TOR"]
+REMOTE_BASE = os.environ.get("LABELCLERK_REMOTE_URL", "https://labelclerk.com").rstrip("/")
+
+
+def local_db_available():
+    return store.DB_PATH.is_file()
+
+
 def tools():
-    ds = store.dataset_names()
+    ds = store.dataset_names() if local_db_available() else FALLBACK_DATASETS
     return [
         {"name": "search_substances", "title": "Search substances",
          "description": "Search all 18 FDA food inventories (16k+ records) by free text, name, CAS number, GRAS notice number, dataset, notifier, FDA status or date range. "
@@ -63,8 +74,66 @@ def tools():
     ]
 
 
+def _remote_get(path, params=None):
+    """GET the hosted REST API; returns parsed JSON. Raises LookupError for 404 and ValueError for 400."""
+    qs = {k: ("1" if v is True else "0" if v is False else str(v)) for k, v in (params or {}).items() if v is not None}
+    url = REMOTE_BASE + path + ("?" + urllib.parse.urlencode(qs) if qs else "")
+    req = urllib.request.Request(url, headers={"User-Agent": "labelclerk-mcp-stdio/" + SERVER_INFO["version"], "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode("utf-8")).get("error") or str(e)
+        except Exception:
+            msg = str(e)
+        if e.code == 404:
+            raise LookupError(msg)
+        if e.code == 400:
+            raise ValueError(msg)
+        raise RuntimeError("Hosted API %s returned HTTP %s: %s" % (REMOTE_BASE, e.code, msg))
+    except (urllib.error.URLError, OSError) as e:
+        raise RuntimeError("No local database at %s, and the hosted API %s could not be reached (%s). "
+                           "Build the database with 'python3 run_pipeline.py all', or use the hosted endpoint %s/mcp."
+                           % (store.DB_PATH, REMOTE_BASE, e, REMOTE_BASE))
+
+
+def call_tool_remote(name, a):
+    """Answer a tool call from the hosted REST API when this copy has no local database."""
+    q = urllib.parse.quote
+    if name == "search_substances":
+        data = _remote_get("/v1/substances", {"q": a.get("query"), "name": a.get("name"), "cas": a.get("cas"), "grn": a.get("grn"),
+                                             "dataset": a.get("dataset"), "notifier": a.get("notifier"), "status": a.get("status"),
+                                             "date_from": a.get("date_from"), "date_to": a.get("date_to"), "date_field": a.get("date_field"),
+                                             "sort": a.get("sort"), "limit": a.get("limit"), "offset": a.get("offset")})
+    elif name == "get_record":
+        data = _remote_get("/v1/records/%s/%s" % (q(str(a.get("dataset", "")), safe=""), q(str(a.get("record_id", "")), safe="")))
+        if not a.get("include_original_fields", True):
+            data.pop("original_fields", None)
+    elif name == "get_gras_notice":
+        g = store.norm_grn(a.get("grn"))
+        if g is None:
+            raise ValueError("grn must contain a number, e.g. 1232 or GRN 001232")
+        data = _remote_get("/v1/gras/%s" % g, {"include_letter_text": bool(a.get("include_letter_text"))})
+        if a.get("include_letter_text"):
+            mc = int(a.get("max_chars", 20000))
+            for lt in data.get("letters") or []:
+                txt = lt.get("text") or ""
+                if len(txt) > mc:
+                    lt["text"] = txt[:mc]; lt["text_truncated"] = True
+    elif name == "list_datasets":
+        data = _remote_get("/v1/datasets")
+    elif name == "recent_changes":
+        data = _remote_get("/v1/changes", {"since": a.get("since"), "dataset": a.get("dataset"), "limit": a.get("limit")})
+    else:
+        raise KeyError(name)
+    return data
+
+
 def call_tool(name, a):
     a = a or {}
+    if not local_db_available():
+        return call_tool_remote(name, a)
     if name == "search_substances":
         data = store.search(q=a.get("query"), name=a.get("name"), cas=a.get("cas"), grn=a.get("grn"), dataset=a.get("dataset"),
                             notifier=a.get("notifier"), status=a.get("status"), date_from=a.get("date_from"), date_to=a.get("date_to"),
@@ -114,7 +183,7 @@ def handle(msg):
         try:
             data = call_tool(name, p.get("arguments"))
             return ok({"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=1)}], "structuredContent": data, "isError": False})
-        except (ValueError, LookupError) as e:
+        except (ValueError, LookupError, RuntimeError) as e:
             return ok({"content": [{"type": "text", "text": "Error: %s" % e}], "isError": True})
     if method in ("resources/list",):
         return ok({"resources": []})

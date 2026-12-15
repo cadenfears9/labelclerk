@@ -152,5 +152,20 @@ class T(unittest.TestCase):
         self.assertEqual(len(lines[1]["result"]["structuredContent"]["datasets"]), 18)
 
 
+class TestStdioWithoutLocalDb(unittest.TestCase):
+    def test_stdio_introspection_without_db(self):
+        import shutil, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(ROOT / "brand.json", Path(d) / "brand.json")
+            for sub in ("fdaapi",):
+                shutil.copytree(ROOT / sub, Path(d) / sub, ignore=shutil.ignore_patterns("__pycache__"))
+            p = subprocess.run([sys.executable, "-m", "fdaapi.mcp"], cwd=d, capture_output=True, text=True, timeout=60,
+                               input='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            lines = [json.loads(l) for l in p.stdout.splitlines()]
+            self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "label-clerk")
+            self.assertEqual(len(lines[1]["result"]["tools"]), 5)
+
+
 if __name__ == "__main__":
     unittest.main()
