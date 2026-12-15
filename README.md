@@ -1,5 +1,7 @@
 # Label Clerk
 
+[![cadenfears9/labelclerk MCP server](https://glama.ai/mcp/servers/cadenfears9/labelclerk/badges/score.svg)](https://glama.ai/mcp/servers/cadenfears9/labelclerk)
+
 **Unofficial search, REST API and MCP server for the U.S. FDA's food ingredient and packaging inventories.**
 
 Label Clerk copies FDA's public Human Foods Program inventories (GRAS notices, food contact notifications, substances added to food, color additives, 21 CFR indirect additives, SCOGS, TOR exemptions and more) into one searchable database. It then serves them three ways:
