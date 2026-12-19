@@ -10,9 +10,25 @@ Label Clerk copies FDA's public Human Foods Program inventories (GRAS notices, f
 - an **MCP server** for AI assistants (Streamable HTTP and stdio),
 - a static, accessible **website** with one page per GRAS notice and CAS number.
 
-Hosted: **https://labelclerk.com** · API docs: **https://labelclerk.com/docs** · MCP endpoint: **https://labelclerk.com/mcp**
+The hosted copy covers 16,155 substance records, 5,553 linked documents and 742 parsed FDA GRAS response letters. Each record links back to its FDA source.
 
-A free tier is available; paid plans are coming. Without a key you can make a small number of trial calls per day per IP address.
+- Website: **https://labelclerk.com**
+- API docs: **https://labelclerk.com/docs/** (OpenAPI spec: https://labelclerk.com/openapi.json)
+- MCP endpoint: **https://labelclerk.com/mcp** (Streamable HTTP)
+- Pricing: **https://labelclerk.com/#pricing** (paid plans: https://labelclerk.com/billing/plans/)
+
+## Pricing
+
+One key works for both the REST API and the MCP server. Each API request or MCP tool call counts as one call. Plans are monthly.
+
+| Plan | Price | Calls | Notes |
+|---|---|---|---|
+| No key | $0 | 30 a day per IP address | Trial calls |
+| Free key | $0 | 1,000 a month (30 a minute) | For evaluation and personal projects. [Get a free key](https://labelclerk.com/#free-key) |
+| Pro | $29 a month | 10,000 a month (120 a minute) | Commercial use, email support |
+| Team | $79 a month | 50,000 a month (300 a minute) | Everything in Pro, plus CSV export of every inventory |
+
+At the monthly limit the API returns HTTP 429; there are no overage charges. You can cancel a paid plan any time.
 
 > **Not affiliated with FDA. Not legal or regulatory advice.** Label Clerk is an independent project. The data is copied from FDA's public inventories and may lag behind FDA or contain errors, including errors FDA published. Always confirm against the linked FDA source before you rely on a record for a label, a filing or a compliance decision. Use of FDA's name here is only to say where the data comes from, not to suggest endorsement.
 
@@ -30,12 +46,6 @@ Server name: `io.github.cadenfears9/labelclerk`. Tools (all read-only):
 
 ### Remote (hosted, nothing to install)
 
-**Claude Code**
-
-```bash
-claude mcp add --transport http label-clerk https://labelclerk.com/mcp
-```
-
 **Cursor** (`~/.cursor/mcp.json` or `.cursor/mcp.json`)
 
 ```json
@@ -48,7 +58,7 @@ claude mcp add --transport http label-clerk https://labelclerk.com/mcp
 }
 ```
 
-**Claude Desktop** (`claude_desktop_config.json`). This uses the `mcp-remote` bridge, which needs Node.js. You can also add the URL as a custom connector in Claude's settings.
+**Desktop clients that only launch local servers.** Use the `mcp-remote` bridge, which needs Node.js. Some desktop clients can also add the URL directly as a remote connector.
 
 ```json
 {
@@ -71,10 +81,10 @@ The stdio server reads `data/fda.db`, which you build yourself (see [Build the d
 git clone https://github.com/cadenfears9/labelclerk.git
 cd labelclerk
 python3 run_pipeline.py all     # builds data/fda.db from FDA (about 25 minutes the first time)
-claude mcp add label-clerk -- python3 -m fdaapi.mcp
+python3 -m fdaapi.mcp           # stdio server; your MCP client runs this command
 ```
 
-For Cursor or Claude Desktop, use the same command in the config, with the absolute path to the clone as the working directory:
+In clients that take a JSON config, such as Cursor, point the server at that command, with the absolute path to the clone as the working directory:
 
 ```json
 {
@@ -114,7 +124,7 @@ curl https://labelclerk.com/v1/changes
 curl -H 'Authorization: Bearer YOUR_KEY' 'https://labelclerk.com/v1/substances?q=sucrose'
 ```
 
-Endpoints: `/v1/substances`, `/v1/records/{dataset}/{record_id}`, `/v1/records/{dataset}/{record_id}/documents`, `/v1/gras/{grn}`, `/v1/gras/{grn}/letters`, `/v1/datasets`, `/v1/changes`, `/v1/export/{dataset}.csv` (planned paid tier). Full reference: https://labelclerk.com/docs and https://labelclerk.com/openapi.json.
+Endpoints: `/v1/substances`, `/v1/records/{dataset}/{record_id}`, `/v1/records/{dataset}/{record_id}/documents`, `/v1/gras/{grn}`, `/v1/gras/{grn}/letters`, `/v1/datasets`, `/v1/changes`, `/v1/export/{dataset}.csv` (Team plan). Full reference: https://labelclerk.com/docs and https://labelclerk.com/openapi.json.
 
 ## Data sources
 
@@ -157,7 +167,10 @@ fly.toml.example    example Fly.io config
 ## Links
 
 - Website: https://labelclerk.com
-- API docs: https://labelclerk.com/docs
+- API docs: https://labelclerk.com/docs/
+- MCP endpoint: https://labelclerk.com/mcp
+- Pricing: https://labelclerk.com/#pricing
+- Plans: https://labelclerk.com/billing/plans/
 - Terms of service: https://labelclerk.com/terms/
 - Privacy policy: https://labelclerk.com/privacy/
 - Accessibility statement: https://labelclerk.com/accessibility/
