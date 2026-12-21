@@ -7,6 +7,7 @@ Field parsing is heuristic; the raw text is always kept so it can be re-parsed.
 import html, json, re, sqlite3, subprocess, shutil
 from datetime import datetime, timezone
 from . import config as C
+from . import ledger
 from .letters_fetch import OUT, INDEX, canon, load_index
 
 MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
@@ -138,8 +139,10 @@ def parse_subject(text):
     return subj, use, out
 
 
-def main(log=print):
-    con = sqlite3.connect(C.DB_PATH)
+def main(log=print, run_id=None, db_path=None):
+    con = sqlite3.connect(db_path or C.DB_PATH)
+    ledger.ensure_schema(con)
+    old_letters = ledger.snapshot_letters(con)
     con.execute("DROP TABLE IF EXISTS letters")
     con.executescript(SCHEMA)
     idx = load_index()
@@ -177,7 +180,10 @@ def main(log=print):
         con.execute("INSERT OR REPLACE INTO letters VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (grn, canon(url), label, r["file"], fmt, d, dsrc, resp, status, subj, use, json.dumps(conds), corr,
                      pages, len(text), needs_ocr, text, r.get("fetched_at"), now()))
-    con.execute("INSERT OR REPLACE INTO build_info VALUES ('letters_extracted_at', ?)", (now(),))
+    ts = now()
+    ev_count, _ = ledger.diff_letters(old_letters, con, run_id=run_id, detected_at=ts, log=log)
+    stats["change_events"] = ev_count
+    con.execute("INSERT OR REPLACE INTO build_info VALUES ('letters_extracted_at', ?)", (ts,))
     con.execute("INSERT OR REPLACE INTO build_info VALUES ('letters_stats', ?)", (json.dumps(stats),))
     con.commit(); con.close()
     log("letters: " + json.dumps(stats))

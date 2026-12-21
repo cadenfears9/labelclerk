@@ -8,7 +8,9 @@ SERVER_INFO = {"name": brand.SLUG, "title": brand.NAME + ": FDA food ingredient 
 SUPPORTED = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 INSTRUCTIONS = (brand.NAME + ". Read-only access to 18 public U.S. FDA food ingredient and packaging inventories (GRAS notices, food contact notifications, "
                 "substances added to food, color additives, 21 CFR indirect additives, SCOGS, TOR and more), plus extracted FDA GRAS response-letter text. "
-                + store.DISCLAIMER + " Cite the source_url in answers.")
+                + store.DISCLAIMER + " Cite the source_url in answers. "
+                "Limits: without a key, 30 tool calls a day per IP address; a free key (get one at https://labelclerk.com/#free-key) allows 1,000 calls a month. "
+                "Send the key as 'Authorization: Bearer <key>'. Each tools/call counts as one call.")
 RO = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
 
@@ -29,7 +31,7 @@ def tools():
         {"name": "search_substances", "title": "Search substances",
          "description": "Search all 18 FDA food inventories (16k+ records) by free text, name, CAS number, GRAS notice number, dataset, notifier, FDA status or date range. "
                         "Returns matching records with dataset, record_id, name, CAS, notifier, dates, FDA status/response, intended use and FDA source links. "
-                        "Use get_record or get_gras_notice for full detail. Example: {\"cas\": \"9031-11-2\"} or {\"query\": \"lactase\", \"dataset\": \"GRASNotices\"}.",
+                        "Use get_record or get_gras_notice for full detail. Example: {\"cas\": \"57-50-1\"} or {\"query\": \"lactase\", \"dataset\": \"GRASNotices\"}.",
          "inputSchema": {"type": "object", "properties": {
              "query": {"type": "string", "description": "Free text matched against name, other names, notifier, exact CAS or exact record id."},
              "name": {"type": "string", "description": "Substring of substance name or synonym."},
@@ -65,11 +67,17 @@ def tools():
          "description": "The 18 FDA inventories covered, with record counts, FDA's 'page last updated' date, when this copy was fetched, and the FDA source URL. Call this to learn valid dataset names.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "annotations": RO},
         {"name": "recent_changes", "title": "Recent changes",
-         "description": "Records added, changed or removed between data refreshes (from the change log), plus the 10 most recent GRAS decisions by FDA closure date. Filter by since (ISO timestamp) and dataset.",
+         "description": "Records and FDA GRAS response letters added, changed or removed between data refreshes, plus the 10 most recent GRAS decisions by FDA closure date. Pass detail='fields' for field-level diffs (field, old_val, new_val, source_url, as_of_date) from the append-only change ledger.",
          "inputSchema": {"type": "object", "properties": {
-             "since": {"type": "string", "description": "ISO date/time, e.g. 2026-12-01"},
+             "since": {"type": "string", "description": "ISO date/time (UTC), e.g. 2026-12-01"},
              "dataset": {"type": "string", "enum": ds},
-             "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50}}, "additionalProperties": False},
+             "detail": {"type": "string", "enum": ["summary", "fields"], "description": "Pass 'fields' for field-level diffs from change_events."},
+             "cas": {"type": "string", "description": "Exact CAS Registry Number, e.g. 57-50-1."},
+             "grn": {"type": "string", "description": "GRAS notice number, e.g. 1232 or 'GRN 001232'."},
+             "entity_type": {"type": "string", "enum": ["substance", "letter", "document", "dataset", "state_law"]},
+             "change": {"type": "string", "enum": ["added", "changed", "removed"]},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+             "offset": {"type": "integer", "minimum": 0, "default": 0}}, "additionalProperties": False},
          "annotations": RO},
     ]
 
@@ -124,7 +132,11 @@ def call_tool_remote(name, a):
     elif name == "list_datasets":
         data = _remote_get("/v1/datasets")
     elif name == "recent_changes":
-        data = _remote_get("/v1/changes", {"since": a.get("since"), "dataset": a.get("dataset"), "limit": a.get("limit")})
+        data = _remote_get("/v1/changes", {
+            "since": a.get("since"), "dataset": a.get("dataset"), "detail": a.get("detail"),
+            "cas": a.get("cas"), "grn": a.get("grn"), "entity_type": a.get("entity_type"),
+            "change": a.get("change"), "limit": a.get("limit"), "offset": a.get("offset"),
+        })
     else:
         raise KeyError(name)
     return data
@@ -132,6 +144,15 @@ def call_tool_remote(name, a):
 
 def call_tool(name, a):
     a = a or {}
+    if not isinstance(a, dict):
+        raise ValueError("arguments must be a JSON object")
+    schema = next((t["inputSchema"] for t in tools() if t["name"] == name), None)
+    if schema is not None:
+        if name == "search_substances" and "q" in a and "query" not in a:   # common slip: accept q as an alias of query
+            a = dict(a); a["query"] = a.pop("q")
+        unknown = sorted(set(a) - set(schema["properties"]))
+        if unknown:   # never ignore a filter we don't understand: that would return unfiltered records
+            raise ValueError("Unknown argument(s): %s. Valid arguments for %s: %s." % (", ".join(map(str, unknown)), name, ", ".join(schema["properties"]) or "none"))
     if not local_db_available():
         return call_tool_remote(name, a)
     if name == "search_substances":
@@ -149,7 +170,11 @@ def call_tool(name, a):
     elif name == "list_datasets":
         data = {"datasets": store.datasets()}
     elif name == "recent_changes":
-        data = store.recent_changes(since=a.get("since"), dataset=a.get("dataset"), limit=a.get("limit", 50))
+        data = store.recent_changes(
+            since=a.get("since"), dataset=a.get("dataset"), limit=a.get("limit", 50),
+            detail=a.get("detail"), cas=a.get("cas"), grn=a.get("grn"),
+            entity_type=a.get("entity_type"), change=a.get("change"), offset=a.get("offset", 0),
+        )
     else:
         raise KeyError(name)
     if isinstance(data, dict):

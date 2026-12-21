@@ -2,9 +2,11 @@
 Enable with BILLING_ENABLED=1 plus the secrets below. With the flag off every billing route returns 404 and nothing here touches the database.
 
 Env (set with `flyctl secrets set`; none are in the repo):
-  STRIPE_SECRET_KEY        sk_test_... first, sk_live_... only when you go live
+  STRIPE_SECRET_KEY        sk_test_... first, sk_live_... only after Caden approves go-live
   STRIPE_WEBHOOK_SECRET    whsec_... from the webhook endpoint in the Stripe Dashboard
-  STRIPE_PRICE_PRO_MONTH, STRIPE_PRICE_PRO_YEAR, STRIPE_PRICE_TEAM_MONTH, STRIPE_PRICE_TEAM_YEAR   price_... ids
+  STRIPE_PRICE_PRO, STRIPE_PRICE_TEAM                  price_... ids of the MONTHLY prices (required for the plans page and checkout)
+  STRIPE_PRICE_PRO_MONTH, STRIPE_PRICE_TEAM_MONTH      same thing under the older names (either spelling works)
+  STRIPE_PRICE_PRO_YEAR, STRIPE_PRICE_TEAM_YEAR        OPTIONAL yearly price ids. Not offered on the plans page; only used if set (API checkout and tier mapping)
   SITE_URL                 https://labelclerk.com (success/cancel/portal return URLs)
 Tier names inside keys.py: Pro = "pro", Team = "bulk".
 Tables live in the same SQLite file as the API keys (KEYS_DB, on the Fly volume).
@@ -31,11 +33,22 @@ def _env(name):
 def price_map():
     """price id -> (tier, interval). Built from env so test and live prices never mix."""
     m = {}
-    for var, tier, interval in (("STRIPE_PRICE_PRO_MONTH", "pro", "month"), ("STRIPE_PRICE_PRO_YEAR", "pro", "year"),
-                                ("STRIPE_PRICE_TEAM_MONTH", "bulk", "month"), ("STRIPE_PRICE_TEAM_YEAR", "bulk", "year")):
+    for var, tier, interval in (("STRIPE_PRICE_PRO", "pro", "month"), ("STRIPE_PRICE_PRO_MONTH", "pro", "month"), ("STRIPE_PRICE_PRO_YEAR", "pro", "year"),
+                                ("STRIPE_PRICE_TEAM", "bulk", "month"), ("STRIPE_PRICE_TEAM_MONTH", "bulk", "month"), ("STRIPE_PRICE_TEAM_YEAR", "bulk", "year")):
         if _env(var):
             m[_env(var)] = (tier, interval)
     return m
+
+
+def monthly_plans():
+    """Plans whose monthly price id is configured, in display order: [(plan, label, price text, calls text)]. Empty until the env is set."""
+    have = {(t, i) for t, i in price_map().values()}
+    out = []
+    if ("pro", "month") in have:
+        out.append(("pro", "Pro", "$29 per month", "10,000 calls a month, 120 a minute, commercial use"))
+    if ("bulk", "month") in have:
+        out.append(("team", "Team", "$79 per month", "50,000 calls a month, 300 a minute, bulk CSV export"))
+    return out
 
 
 def _db():
@@ -96,9 +109,11 @@ def create_checkout(plan, interval, email=None):
     price = next((p for p, (t, i) in price_map().items() if t == tier and i == interval), None)
     if not tier or not price:
         raise ValueError("Unknown plan or interval.")
+    if not _env("STRIPE_SECRET_KEY"):
+        raise RuntimeError("Billing is not configured.")
     site = _env("SITE_URL").rstrip("/") or "https://labelclerk.com"
     d = {"mode": "subscription", "line_items[0][price]": price, "line_items[0][quantity]": "1",
-         "success_url": site + "/billing/success/?session_id={CHECKOUT_SESSION_ID}", "cancel_url": site + "/pricing/",
+         "success_url": site + "/billing/success/?session_id={CHECKOUT_SESSION_ID}", "cancel_url": site + "/#pricing",
          "metadata[tier]": tier, "subscription_data[metadata][tier]": tier, "billing_address_collection": "auto"}
     if email:
         d["customer_email"] = email
@@ -113,7 +128,7 @@ def create_portal(api_key):
     if not r:
         raise LookupError("This key has no paid subscription.")
     site = _env("SITE_URL").rstrip("/") or "https://labelclerk.com"
-    return http_post("/billing_portal/sessions", {"customer": r[0], "return_url": site + "/pricing/"})["url"]
+    return http_post("/billing_portal/sessions", {"customer": r[0], "return_url": site + "/#pricing"})["url"]
 
 
 # ---- webhook handling --------------------------------------------------------------------------------------------------
@@ -129,6 +144,19 @@ def _tier_from_sub(sub):
 def _set_key(c, key_hash, tier, active):
     if key_hash:
         c.execute("UPDATE api_keys SET tier=?, active=? WHERE key_hash=?", (tier, 1 if active else 0, key_hash))
+
+
+def _downgrade(c, key_hash):
+    """Subscription over: the key goes back to the Free plan (1,000 calls a month) and keeps working. If the same email already holds another
+    active free key (the database allows one per email), this key is switched off instead, so nobody ends up with two free keys."""
+    if not key_hash:
+        return "none"
+    try:
+        c.execute("UPDATE api_keys SET tier='free', active=1 WHERE key_hash=?", (key_hash,))
+        return "free"
+    except sqlite3.IntegrityError:
+        c.execute("UPDATE api_keys SET active=0 WHERE key_hash=?", (key_hash,))
+        return "off"
 
 
 def handle_event(ev):
@@ -175,7 +203,8 @@ def _checkout_completed(c, s):
     import secrets
     api_key = "fdi_" + secrets.token_urlsafe(24)       # raw key exists only here and on the success page; the DB keeps the sha256
     kh = keys.h(api_key)
-    c.execute("INSERT INTO api_keys VALUES (?,?,?,?,?,1)", (kh, api_key[:10], tier, "stripe:" + (cid or ""), _now()))   # same transaction as the customer row
+    c.execute("INSERT INTO api_keys (key_hash, prefix, tier, label, created_at, active, email) VALUES (?,?,?,?,?,1,?)",
+              (kh, api_key[:10], tier, "stripe:" + (cid or ""), _now(), (email or "").strip().lower() or None))   # same transaction as the customer row
     c.execute("INSERT OR REPLACE INTO billing_customers VALUES (?,?,?,?,?,?,?)", (cid, sub_id, email, tier, "active", kh, _now()))
     c.execute("INSERT OR REPLACE INTO pending_reveal VALUES (?,?,?)", (s["id"], api_key, time.time()))
     return "issued_key"
@@ -191,9 +220,12 @@ def _sub_changed(c, sub):
         c.execute("INSERT INTO billing_customers VALUES (?,?,?,?,?,?,?)", (cid, sub.get("id"), None, tier, status, None, _now()))
         return "recorded_before_checkout"
     alive = status in LIVE_STATUSES
-    _set_key(c, row[0], tier, alive)
+    if alive:
+        _set_key(c, row[0], tier, True)
+    else:
+        _downgrade(c, row[0])
     c.execute("UPDATE billing_customers SET subscription_id=?, tier=?, status=?, updated_at=? WHERE customer_id=?", (sub.get("id"), tier, status, _now(), cid))
-    return "tier_%s_%s" % (tier, "active" if alive else "revoked")
+    return "tier_%s_%s" % (tier, "active" if alive else "downgraded")
 
 
 def _sub_ended(c, sub):
@@ -201,9 +233,9 @@ def _sub_ended(c, sub):
     row = c.execute("SELECT key_hash FROM billing_customers WHERE customer_id=?", (cid,)).fetchone()
     if not row:
         return "ignored_unknown_customer"
-    _set_key(c, row[0], "free", False)                 # revoke: the key stops working; a new checkout re-activates it
+    r = _downgrade(c, row[0])                          # back to Free, key keeps working; a new checkout puts the same key on the paid tier again
     c.execute("UPDATE billing_customers SET status='canceled', updated_at=? WHERE customer_id=?", (_now(), cid))
-    return "revoked"
+    return "downgraded" if r == "free" else "ended_key_off"
 
 
 def take_reveal(session_id):

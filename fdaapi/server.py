@@ -25,7 +25,8 @@ def openapi():
                 "400": {"description": "Bad parameter"}, "401": {"description": "Unknown API key"}, "429": {"description": "Rate limit or quota reached"}}
     return {"openapi": "3.1.0",
             "info": {"title": brand.NAME + " API: FDA food ingredient & packaging inventories (unofficial)", "version": "0.3.0", "description": store.DISCLAIMER +
-                     " Read-only. Send your key as 'Authorization: Bearer <key>' or 'X-API-Key'. Without a key: 30 calls/day per IP."},
+                     " Read-only. Send your key as 'Authorization: Bearer <key>' or 'X-API-Key'. Without a key: 30 calls/day per IP. Free key: 1,000 calls/month, 30/minute (get one at /#free-key). "
+                     "Pro: 10,000 calls/month, 120/minute. Team: 50,000 calls/month, 300/minute, CSV export. Paid plans: labelclerk.com/billing/plans/. At the limit the API returns 429."},
             "servers": [{"url": "/"}],
             "components": {"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}, "apiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}},
             "security": [{}, {"bearer": []}, {"apiKey": []}],
@@ -48,11 +49,23 @@ def openapi():
                 "/v1/gras/{grn}/letters": {"get": {"summary": "FDA response letters for a GRAS notice, with text", "operationId": "getGrasLetters",
                     "parameters": [{"name": "grn", "in": "path", "required": True, "schema": {"type": "string"}}], "responses": resp("letters[]")}},
                 "/v1/datasets": {"get": {"summary": "The 18 inventories with 'as of' dates", "operationId": "listDatasets", "responses": resp("datasets[]")}},
-                "/v1/changes": {"get": {"summary": "Recent changes between refreshes", "operationId": "recentChanges",
-                    "parameters": [P("since", "ISO timestamp"), P("dataset", "dataset"), P("limit", "1-500", "integer")], "responses": resp("changes[], latest_gras_decisions[]")}},
-                "/v1/export/{dataset}.csv": {"get": {"summary": "Bulk CSV export (planned paid tier only)", "operationId": "exportDataset",
+                "/v1/changes": {"get": {"summary": "Recent changes between refreshes (pass detail=fields for field-level diffs with source links)", "operationId": "recentChanges",
+                    "parameters": [
+                        P("since", "ISO date or timestamp (UTC)"),
+                        P("dataset", "Dataset name"),
+                        P("detail", "summary (default) or fields (append-only change_events ledger with field, old_val, new_val, source_url, as_of_date)"),
+                        P("cas", "Exact CAS number"),
+                        P("grn", "GRAS notice number"),
+                        P("entity_type", "substance|letter|document|dataset|state_law"),
+                        P("change", "added|changed|removed"),
+                        P("limit", "1-500", "integer"),
+                        P("offset", ">=0", "integer"),
+                    ], "responses": resp("changes[], latest_gras_decisions[]")}},
+                "/v1/export/{dataset}.csv": {"get": {"summary": "Bulk CSV export (Team plan only)", "operationId": "exportDataset",
                     "parameters": [{"name": "dataset", "in": "path", "required": True, "schema": {"type": "string"}}], "responses": {"200": {"description": "CSV"}, "403": {"description": "Tier does not include export"}}}},
-                "/mcp": {"post": {"summary": "MCP Streamable HTTP endpoint (JSON-RPC 2.0)", "operationId": "mcp", "responses": {"200": {"description": "JSON-RPC response"}}}},
+                "/mcp": {"post": {"summary": "MCP Streamable HTTP endpoint (JSON-RPC 2.0). Each tools/call counts as one call against your key.", "operationId": "mcp", "responses": {"200": {"description": "JSON-RPC response"}}}},
+                "/api/keys/free": {"post": {"summary": "Get a free API key (1,000 calls/month). Body: email, agree=true. One active free key per email; 3 keys per IP per day. The key is shown once.", "operationId": "freeKey",
+                    "responses": {"200": {"description": "key (shown once)"}, "400": {"description": "Bad email or terms not accepted"}, "409": {"description": "This email already has a free key"}, "429": {"description": "Too many signups from this address today"}}}},
             }}
 
 
@@ -69,6 +82,46 @@ def waitlist_add(email, role, use_case, would_pay):
     c.execute("CREATE TABLE IF NOT EXISTS waitlist (email TEXT PRIMARY KEY, role TEXT, use_case TEXT, would_pay TEXT, created_at TEXT)")
     c.execute("INSERT OR IGNORE INTO waitlist VALUES (?,?,?,?,?)", (email, role, use_case, would_pay, datetime.now(timezone.utc).isoformat()))
     c.commit(); c.close()
+
+
+def limit_help(tier):
+    """Extra fields on HTTP 429 responses: where to get a free key and where paid plans are."""
+    base = _site_url()
+    links = {"plans": base + "/billing/plans/"}
+    if tier == "anon":
+        links = {"free_key": base + "/#free-key", **links}
+        msg = ("No-key calls are limited to 30 a day and 10 a minute per IP address. Get a free key for 1,000 calls a month at %s, "
+               "or see Pro ($29/month) and Team ($79/month, CSV export) at %s." % (links["free_key"], links["plans"]))
+    elif tier == "free":
+        msg = "Need more calls or commercial use? Pro ($29/month, 10,000 calls) and Team ($79/month, 50,000 calls, CSV export): %s." % links["plans"]
+    elif tier == "pro":
+        msg = "Need more calls or CSV export? Team ($79/month, 50,000 calls, CSV export): %s." % links["plans"]
+    else:
+        msg = "Plans and billing: %s. For higher volume, email %s." % (links["plans"], brand.FEEDBACK_CONTACT)
+    return {"help": msg, "links": links}
+
+
+def _site_url():
+    try:
+        return (json.loads((ROOT / "brand.json").read_text()).get("site_url") or "https://labelclerk.com").rstrip("/")
+    except (OSError, ValueError):
+        return "https://labelclerk.com"
+
+
+_BS = None
+
+
+def _build_site():
+    """Load site/build_site.py once so /search/ uses the same header, footer and page shell as the static pages."""
+    global _BS
+    if _BS is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lc_build_site", ROOT / "site" / "build_site.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.BUILT = store.build_info().get("built_at", "")
+        _BS = mod
+    return _BS
 
 
 class H(BaseHTTPRequestHandler):
@@ -116,7 +169,10 @@ class H(BaseHTTPRequestHandler):
         if not ok:
             if "retry_after" in info:
                 hdr["Retry-After"] = info["retry_after"]
-            self._send(info["status"], {"error": info["error"], "meta": store.meta()}, headers=hdr)
+            body = {"error": info["error"], "meta": store.meta()}
+            if info["status"] == 429:   # point callers at the free key and paid plans (REST and MCP share this path)
+                body.update(limit_help(info.get("tier")))
+            self._send(info["status"], body, headers=hdr)
             return None
         return info, hdr
 
@@ -132,19 +188,74 @@ class H(BaseHTTPRequestHandler):
         if path in ("/docs", "/docs/") and not (PUBLIC / "docs" / "index.html").exists():
             return self._send(200, docs_html(), "text/html; charset=utf-8")
         if path == "/mcp":
+            # Browsers (Accept includes text/html) get a human-readable page. MCP clients asking for text/event-stream keep the old 405.
+            accept = (self.headers.get("Accept") or "").lower()
+            if "text/html" in accept and "text/event-stream" not in accept:
+                return self.mcp_info_page()
             return self._send(405, {"error": "This server does not offer a server-to-client SSE stream; POST JSON-RPC to /mcp."}, headers={"Allow": "POST"})
         if path.startswith("/v1/"):
             return self.api(path, qs)
         if path.rstrip("/") == "/billing/success" and billing.enabled():
             return self.billing_success(qs.get("session_id", ""))
+        if path.rstrip("/") in ("/billing/plans", "/billing/manage") and billing.enabled():
+            return self.billing_page(path.rstrip("/").rsplit("/", 1)[1])
+        if path.rstrip("/") == "/search":
+            return self.search_page(qs)
         return self.static(path)
+
+    def search_page(self, qs):
+        """Server-rendered site search (/search/?q=...), including a no-JavaScript empty page. Reads SQLite directly; not counted as an API call."""
+        from . import sitesearch
+        bs = _build_site()
+        shell = lambda t, d, b, pth: bs.page(t, d, b, pth).replace('<meta name="description"', '<meta name="robots" content="noindex,follow"><meta name="description"', 1)
+        try:
+            html_out = sitesearch.results_page(shell, qs)
+        except ValueError as e:
+            import html as _h
+            html_out = shell("Search | " + brand.NAME, "Search", '<div class="wrap page"><h1>Search</h1><p>%s</p><p><a href="/search/">Back to search</a></p></div>' % _h.escape(str(e)), "/search/")
+        return self._send(200, html_out, "text/html; charset=utf-8", {"Cache-Control": "no-store"})
+
+    GLAMA_CONNECTOR = "https://glama.ai/mcp/connectors/io.github.cadenfears9/labelclerk"
+    MCP_CONFIG = ('{\n  "mcpServers": {\n    "%s": {\n      "url": "%s/mcp",\n'
+                  '      "headers": { "Authorization": "Bearer YOUR_KEY" }\n    }\n  }\n}')
+
+    def _shell(self, title, desc, body, path, noindex=False):
+        """Wrap server-rendered content in the same header, nav, disclaimer and footer as the static site."""
+        out = _build_site().page(title, desc, body, path)
+        if noindex:
+            out = out.replace('<meta name="description"', '<meta name="robots" content="noindex"><meta name="description"', 1)
+        return out
+
+    def mcp_info_page(self):
+        import html
+        cfg = html.escape(self.MCP_CONFIG % (brand.SLUG, _site_url()))
+        tools = [("search_substances", "Search all 18 inventories by name, CAS number, GRAS notice number, notifier, FDA status or date."),
+                 ("get_record", "Full detail of one record, including the original FDA fields, linked documents and letters."),
+                 ("get_gras_notice", "One GRAS notice with parsed FDA response-letter fields, and optionally the letter text."),
+                 ("list_datasets", "The 18 inventories, with record counts and FDA 'page last updated' dates."),
+                 ("recent_changes", "Records added, changed or removed between monthly data refreshes.")]
+        rows = "".join('<tr><th scope="row"><code>%s</code></th><td>%s</td></tr>'  % (html.escape(n), html.escape(d)) for n, d in tools)
+        body = f"""<div class="wrap"><div class="page"><h1>Label Clerk MCP server</h1>
+<p class="lede">This address is the hosted MCP (Model Context Protocol) endpoint for {html.escape(brand.NAME)}. MCP clients connect to it over Streamable HTTP by sending JSON-RPC requests with <code>POST</code>. It is read-only and covers 18 public FDA food ingredient and food-contact inventories.</p>
+<h2>Endpoint</h2>
+<p><code>{html.escape(_site_url())}/mcp</code> (Streamable HTTP). Opening this address in a browser shows this page; MCP clients use <code>POST</code>.</p>
+<h2>MCP client config</h2>
+<pre tabindex="0" role="region" aria-label="MCP client configuration example"><code>{cfg}</code></pre>
+<p>The key is optional. Without a key, each IP address gets 30 tool calls a day. A <a href="/#free-key">free key</a> allows 1,000 calls a month. Each <code>tools/call</code> counts as one call. One key works for both the MCP server and the <a href="/docs/">REST API</a>.</p>
+<h2>Tools</h2>
+<div class="tw"><table class="t"><caption>Tools on this MCP server</caption><thead><tr><th scope="col">Tool</th><th scope="col">What it does</th></tr></thead><tbody>{rows}</tbody></table></div>
+<p>The same server also runs locally over stdio. Setup details are in the <a href="/docs/">API docs</a> and the <a href="/#quickstart">quick start</a>. Plans are on the <a href="/billing/plans/">plans page</a>.</p>
+<p class="note">Listed on Glama: <a href="{self.GLAMA_CONNECTOR}">Label Clerk MCP connector</a>.</p>
+</div></div>"""
+        return self._send(200, self._shell("MCP server | " + brand.NAME + " (unofficial)", "Hosted Streamable HTTP MCP endpoint for 18 public FDA food ingredient and food-contact inventories: endpoint, MCP client config, tools and limits.", body, "/mcp"),
+                          "text/html; charset=utf-8", {"Cache-Control": "no-store", "Vary": "Accept"})
 
     def billing_success(self, session_id):
         import html
         key = billing.take_reveal(session_id) if re.fullmatch(r"cs_[A-Za-z0-9_]{10,200}", session_id) else None
         if key:
             msg = ("<h1>You are subscribed</h1><p>Your API key is shown once. Copy it now and keep it private:</p><p><code id=key>%s</code></p>"
-                   "<p>Send it as <code>Authorization: Bearer YOUR_KEY</code> or <code>X-API-Key</code>. Manage or cancel your plan any time from the link on the pricing page. "
+                   "<p>Send it as <code>Authorization: Bearer YOUR_KEY</code> or <code>X-API-Key</code>. Manage or cancel your plan any time at <a href='/billing/manage/'>labelclerk.com/billing/manage/</a>. "
                    "Lost it? Email hello@labelclerk.com and I will issue a new one.</p>" % html.escape(key))
         else:
             msg = ("<h1>Thanks</h1><p>If you just paid, your key can take up to a minute to appear: refresh this page. If you already had a key, it is active again on your new plan. "
@@ -153,12 +264,56 @@ class H(BaseHTTPRequestHandler):
                 "<title>Subscription</title><main style='font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem'>%s</main></html>" % msg)
         return self._send(200, page, "text/html; charset=utf-8", {"Cache-Control": "no-store"})
 
+    def billing_page(self, which):
+        """Server-rendered, JavaScript-free pages that exist only while BILLING_ENABLED is on: /billing/plans/ (Checkout buttons) and /billing/manage/ (portal)."""
+        import html
+        if which == "plans":
+            cards = []
+            for plan, lbl, price, calls in billing.monthly_plans():
+                amount = price.replace(" per month", "")
+                extra = ('<li>10,000 calls a month</li><li>Up to 120 calls a minute</li><li>Commercial use</li><li>Email support</li>' if plan == "pro" else
+                         '<li>50,000 calls a month</li><li>Up to 300 calls a minute</li><li>Everything in Pro</li><li>CSV export of every inventory</li>')
+                cards.append('<div class="tier"><h2>%s</h2><p class="price">%s<small> a month</small></p><p class="sub">Billed monthly, cancel any time</p><ul>%s</ul>'
+                             "<form class='cta' method=post action='/api/billing/checkout'><input type=hidden name=plan value='%s'><input type=hidden name=interval value=month>"
+                             '<button class="btn" type=submit>Subscribe to %s<span class="sr"> (%s, opens Stripe Checkout)</span></button></form></div>'
+                             % (html.escape(lbl), html.escape(amount), extra, plan, html.escape(lbl), html.escape(price)))
+            free = ('<div class="tier"><h2>Free</h2><p class="price">$0</p><p class="sub">For trying it out and personal projects</p>'
+                    '<ul><li>1,000 calls a month with a free key</li><li>No key: 30 calls a day per IP address</li><li>Up to 30 calls a minute</li><li>All 18 inventories, letter links and parsed fields</li><li>REST API and MCP</li></ul>'
+                    '<p class="cta"><a class="btn ghost" href="/#free-key">Get a free key</a></p></div>')
+            grid = '<div class="tiers tiers3">' + free + "".join(cards) + "</div>"
+            if not cards:
+                grid += "<p>No paid plan is available right now.</p>"
+            body = ('<div class="wrap"><div class="page"><h1>Plans</h1><p>One key works for both the read-only REST API and the MCP server, across all 18 FDA food ingredient and packaging inventories, including the parsed FDA GRAS response letters. Each API request or MCP tool call counts as one call. Prices are in US dollars.</p>'
+                    + grid +
+                    '<p>After Stripe Checkout, your paid API key is shown once on the confirmation page. You can manage or cancel your plan any time at <a href="/billing/manage/">Manage billing</a>.</p>'
+                    '<p>Plans renew monthly until you cancel. Payment is handled by Stripe; Label Clerk never sees your card. Free keys are for evaluation and personal projects; commercial use needs Pro or Team. See the <a href="/terms/">Terms</a> and <a href="/privacy/">Privacy Policy</a>, or compare all plans on the <a href="/#pricing">home page</a>. Questions: <a href="mailto:hello@labelclerk.com">hello@labelclerk.com</a>.</p></div></div>')
+            return self._send(200, self._shell("Plans | Label Clerk", "Label Clerk plans: Free ($0), Pro ($29 a month) and Team ($79 a month) for the REST API and MCP server.", body, "/billing/plans/", noindex=True),
+                              "text/html; charset=utf-8", {"Cache-Control": "no-store"})
+        body = ('<div class="wrap"><div class="page"><h1>Manage billing</h1><p>Paste your API key to open the Stripe billing portal, where you can cancel, change plan, update your card and download invoices.</p>'
+                "<form class='wl' method=post action='/api/billing/portal'><p><label for=k>API key</label><br><input id=k name=api_key type=password autocomplete=off required></p>"
+                '<p><button class="btn" type=submit>Open billing portal</button></p></form></div></div>')
+        return self._send(200, self._shell("Manage billing | Label Clerk", "Manage your Label Clerk subscription.", body, "/billing/manage/", noindex=True), "text/html; charset=utf-8", {"Cache-Control": "no-store"})
+
+    @staticmethod
+    def _allowed_params(path):
+        if path == "/v1/substances":
+            return {"q", "name", "cas", "grn", "dataset", "notifier", "status", "date_from", "date_to", "date_field", "sort", "limit", "offset"}
+        if path == "/v1/changes":
+            return {"since", "dataset", "limit", "detail", "cas", "grn", "entity_type", "change", "offset"}
+        if re.fullmatch(r"/v1/gras/[^/]+", path):
+            return {"include_letter_text"}
+        return set()
+
     def api(self, path, qs):
         lim = self._limit()
         if not lim:
             return
         info, hdr = lim
         try:
+            allowed = self._allowed_params(path)
+            unknown = sorted(set(qs) - allowed)
+            if unknown:   # an unrecognized filter must never fall through to an unfiltered result
+                raise ValueError("Unknown parameter(s): %s. Valid parameters here: %s." % (", ".join(unknown), ", ".join(sorted(allowed)) or "none"))
             m = re.fullmatch(r"/v1/records/([^/]+)/([^/]+)(/documents)?", path)
             if path == "/v1/substances":
                 data = store.search(q=qs.get("q"), name=qs.get("name"), cas=qs.get("cas"), grn=qs.get("grn"), dataset=qs.get("dataset"), notifier=qs.get("notifier"),
@@ -176,10 +331,14 @@ class H(BaseHTTPRequestHandler):
             elif path == "/v1/datasets":
                 data = {"datasets": store.datasets()}
             elif path == "/v1/changes":
-                data = store.recent_changes(since=qs.get("since"), dataset=qs.get("dataset"), limit=qs.get("limit", 50))
+                data = store.recent_changes(
+                    since=qs.get("since"), dataset=qs.get("dataset"), limit=qs.get("limit", 50),
+                    detail=qs.get("detail"), cas=qs.get("cas"), grn=qs.get("grn"),
+                    entity_type=qs.get("entity_type"), change=qs.get("change"), offset=qs.get("offset", 0),
+                )
             elif re.fullmatch(r"/v1/export/[^/]+\.csv", path):
                 if info["tier"] != "bulk":
-                    return self._send(403, {"error": "Bulk export is part of a planned paid tier.", "meta": store.meta()}, headers=hdr)
+                    return self._send(403, {"error": "Bulk CSV export is part of the Team plan ($79/mo; see labelclerk.com/billing/plans/).", "meta": store.meta()}, headers=hdr)
                 ds = path.split("/")[3][:-4]
                 rows = store.export_rows(ds)
                 buf = io.StringIO(); buf.write("# " + store.DISCLAIMER + "\n")
@@ -214,6 +373,8 @@ class H(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/mcp":
             return self.mcp_post()
+        if path == "/api/keys/free":
+            return self.free_key_post()
         if path.startswith(("/api/stripe/", "/api/billing/")):
             return self.billing_post(path)
         if path == "/api/waitlist":
@@ -233,6 +394,40 @@ class H(BaseHTTPRequestHandler):
             waitlist_add(email, (d.get("role") or "")[:100], (d.get("use_case") or "")[:1000], (d.get("would_pay") or "")[:50])
             return self._send(200, {"ok": True})
         return self._send(404, {"error": "Not found"})
+
+    def free_key_post(self):
+        """Self-serve free key. JSON in -> JSON out (the site's script). Plain form post -> a small HTML page (works without JavaScript)."""
+        try:
+            raw = self._body(20000)
+            is_json = "json" in (self.headers.get("Content-Type") or "")
+            d = json.loads(raw or b"{}") if is_json else {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+            if not isinstance(d, dict):
+                raise ValueError("bad body")
+        except ValueError:
+            return self._send(400, {"ok": False, "error": "Could not read the form."})
+        nostore = {"Cache-Control": "no-store"}
+
+        def out(code, ok, msg, key=None):
+            if is_json:
+                return self._send(code, {"ok": ok, "error": None if ok else msg, "key": key, "message": msg if ok else None}, headers=nostore)
+            import html
+            body = ("<h1>Your free API key</h1><p>Shown once. Copy it now and keep it private:</p><p><code>%s</code></p><p>%s</p>" % (html.escape(key), html.escape(msg))) if ok else \
+                   ("<h1>No key issued</h1><p>%s</p><p><a href='/#free-key'>Back to the form</a></p>" % html.escape(msg))
+            return self._send(code, "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta name=robots content=noindex><title>Free API key</title>"
+                              "<main style='font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem'>%s</main></html>" % body, "text/html; charset=utf-8", nostore)
+
+        if d.get("website"):  # honeypot: look successful, issue nothing
+            return out(200, True, "Check your details and try again if you did not get a key.", "")
+        if str(d.get("agree", "")).lower() not in ("1", "true", "on", "yes"):
+            return out(400, False, "Please agree to the Terms of Service and Privacy Policy to get a key.")
+        status, key = keys.signup_free(str(d.get("email") or ""), self._ip())
+        if status == "ok":
+            return out(200, True, "Send it as 'Authorization: Bearer YOUR_KEY' or 'X-API-Key'. Free keys get 1,000 calls a month.", key)
+        if status == "exists":
+            return out(409, False, "That email address already has a free key. Keys are shown only once; email hello@labelclerk.com and I will help.")
+        if status == "ip_limit":
+            return out(429, False, "Too many key requests from your network today. Try again tomorrow, or email hello@labelclerk.com.")
+        return out(400, False, "That email address does not look right. Check it for typos and try again.")
 
     def billing_post(self, path):
         if not billing.enabled():
@@ -264,11 +459,13 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"url": url})
             return self._send(303, b"", "text/plain", {"Location": url})
         if path == "/api/billing/portal":
-            k = self._key()
+            form = "json" not in (self.headers.get("Content-Type") or "") and bool(raw)       # the /billing/manage/ form posts the key in the body
+            k = self._key() or ({k_: v[0] for k_, v in parse_qs(raw.decode("utf-8", "replace")).items()}.get("api_key", "").strip() if form else None)
             if not k or not keys.lookup(k):
                 return self._send(401, {"error": "Send your API key to open your billing portal."})
             try:
-                return self._send(200, {"url": billing.create_portal(k)})
+                url = billing.create_portal(k)
+                return self._send(303, b"", "text/plain", {"Location": url, "Cache-Control": "no-store"}) if form else self._send(200, {"url": url})
             except LookupError as e:
                 return self._send(404, {"error": str(e)})
             except RuntimeError as e:

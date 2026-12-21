@@ -82,6 +82,13 @@ class Billing(unittest.TestCase):
         self.assertFalse(billing.enabled())
         self.assertEqual(webhook(ev("evt_off", "customer.subscription.deleted", sub("cus_x", "price_pro_m")))[0], 404)
         self.assertEqual(call("POST", "/api/billing/checkout", b"plan=pro", {"Content-Type": "application/x-www-form-urlencoded"})[0], 404)
+        self.assertEqual(call("POST", "/api/billing/portal", b"api_key=x", {"Content-Type": "application/x-www-form-urlencoded"})[0], 404)
+        for p in ("/billing/plans/", "/billing/manage/", "/billing/success/?session_id=cs_test_abc1234567"):   # no page exists while billing is off
+            self.assertEqual(call("GET", p)[0], 404, p)
+        # flag on but no webhook secret = still off (half-configured must not expose anything)
+        os.environ["BILLING_ENABLED"] = "1"; os.environ.pop("STRIPE_WEBHOOK_SECRET")
+        self.assertFalse(billing.enabled())
+        self.assertEqual(call("GET", "/billing/plans/")[0], 404)
 
     def test_signature_rules(self):
         raw = b'{"a":1}'
@@ -117,20 +124,29 @@ class Billing(unittest.TestCase):
         # 4. card fails: access stays (Stripe retries), status recorded
         self.assertEqual(json.loads(webhook(ev("evt_3", "invoice.payment_failed", {"customer": "cus_L"}))[2])["result"], "payment_failed_recorded")
         self.assertEqual(keys.lookup(key), "bulk")
-        # 5. Stripe gives up: unpaid -> key off
+        # 5. Stripe gives up: unpaid -> back to Free, key still works
         webhook(ev("evt_4", "customer.subscription.updated", sub("cus_L", "price_team_y", status="unpaid")))
-        self.assertIsNone(keys.lookup(key))
+        self.assertEqual(keys.lookup(key), "free")
         # 6. customer pays again: back on
         webhook(ev("evt_5", "customer.subscription.updated", sub("cus_L", "price_pro_m", status="active")))
         self.assertEqual(keys.lookup(key), "pro")
-        # 7. cancellation ends: revoked
-        webhook(ev("evt_6", "customer.subscription.deleted", sub("cus_L", "price_pro_m")))
-        self.assertIsNone(keys.lookup(key))
-        s, _, b = call("GET", "/v1/datasets", headers={"Authorization": "Bearer " + key})
-        self.assertEqual(s, 401)
+        # 7. cancellation ends: downgraded to Free, key keeps working with Free limits
+        self.assertEqual(json.loads(webhook(ev("evt_6", "customer.subscription.deleted", sub("cus_L", "price_pro_m")))[2])["result"], "downgraded")
+        self.assertEqual(keys.lookup(key), "free")
+        s, h, b = call("GET", "/v1/datasets", headers={"Authorization": "Bearer " + key})
+        self.assertEqual((s, h["X-RateLimit-Limit"]), (200, "1000"))
         # 8. resubscribing re-activates the same key at the new tier
         webhook(ev("evt_7", "checkout.session.completed", session("cs_test_def7654321", "cus_L", tier="bulk")))
         self.assertEqual(keys.lookup(key), "bulk")
+
+    def test_downgrade_when_email_already_has_free_key(self):
+        keys.create("free", "existing", "dup@example.com")
+        webhook(ev("evt_d1", "checkout.session.completed", dict(session("cs_test_dxxxxxxxxx", "cus_D"), customer_details={"email": "dup@example.com"})))
+        key = call("GET", "/billing/success/?session_id=cs_test_dxxxxxxxxx")[2].decode().split("<code id=key>")[1].split("</code>")[0]
+        self.assertEqual(keys.lookup(key), "pro")
+        res = json.loads(webhook(ev("evt_d2", "customer.subscription.deleted", sub("cus_D", "price_pro_m", sid="sub_d")))[2])["result"]
+        self.assertEqual(res, "ended_key_off")                      # the email keeps its one free key; this key switches off, no 500 loop
+        self.assertIsNone(keys.lookup(key))
 
     def test_unpaid_or_unknown_ignored(self):
         self.assertEqual(json.loads(webhook(ev("evt_u1", "checkout.session.completed", session("cs_test_u1xxxxxxxx", "cus_U", paid="unpaid")))[2])["result"], "ignored_not_paid_subscription")
@@ -168,6 +184,42 @@ class Billing(unittest.TestCase):
         self.assertEqual(call("POST", "/api/billing/portal", b"")[0], 401)
         free = keys.create("free", "t")
         self.assertEqual(call("POST", "/api/billing/portal", b"", {"X-API-Key": free})[0], 404)
+
+    def test_plain_price_env_names_and_pages(self):
+        for k in PRICES: os.environ.pop(k)
+        self.assertEqual(billing.monthly_plans(), [])
+        s, _, b = call("GET", "/billing/plans/")
+        self.assertEqual(s, 200); self.assertIn(b"No paid plan is available", b); self.assertNotIn(b"Subscribe to", b)
+        os.environ.update(STRIPE_PRICE_PRO="price_p", STRIPE_PRICE_TEAM="price_t")
+        try:
+            self.assertEqual(billing.price_map(), {"price_p": ("pro", "month"), "price_t": ("bulk", "month")})
+            self.assertEqual([p[0] for p in billing.monthly_plans()], ["pro", "team"])
+            s, h, b = call("GET", "/billing/plans/")
+            self.assertEqual((s, h["Cache-Control"]), (200, "no-store"))
+            self.assertIn(b"$29 per month", b); self.assertIn(b"$79 per month", b); self.assertIn(b"value='pro'", b); self.assertIn(b"value='team'", b)
+            sent = []
+            billing.http_post = lambda path, data: (sent.append(data), {"url": "https://checkout.stripe.test/x"})[1]
+            self.assertEqual(call("POST", "/api/billing/checkout", b"plan=pro&interval=month", {"Content-Type": "application/x-www-form-urlencoded"})[0], 303)
+            self.assertEqual(sent[0]["line_items[0][price]"], "price_p")
+            self.assertEqual(call("POST", "/api/billing/checkout", b"plan=pro&interval=year", {"Content-Type": "application/x-www-form-urlencoded"})[0], 400)   # yearly not configured
+            os.environ.pop("STRIPE_SECRET_KEY")
+            self.assertEqual(call("POST", "/api/billing/checkout", b"plan=pro&interval=month", {"Content-Type": "application/x-www-form-urlencoded"})[0], 400)   # no secret key: clean error, no Stripe call
+            os.environ["STRIPE_SECRET_KEY"] = "sk_test_fake"
+        finally:
+            os.environ.pop("STRIPE_PRICE_PRO"); os.environ.pop("STRIPE_PRICE_TEAM")
+
+    def test_manage_page_and_portal_form(self):
+        s, h, b = call("GET", "/billing/manage/")
+        self.assertEqual(s, 200); self.assertIn(b"name=api_key", b); self.assertIn(b"<label for=k>", b)
+        sent = []
+        billing.http_post = lambda path, data: (sent.append((path, data)), {"url": "https://billing.stripe.test/p/9"})[1]
+        webhook(ev("evt_m1", "checkout.session.completed", session("cs_test_mxxxxxxxxx", "cus_M")))
+        key = call("GET", "/billing/success/?session_id=cs_test_mxxxxxxxxx")[2].decode().split("<code id=key>")[1].split("</code>")[0]
+        s, h, _ = call("POST", "/api/billing/portal", ("api_key=" + key).encode(), {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual((s, h["Location"]), (303, "https://billing.stripe.test/p/9"))
+        self.assertEqual(sent[-1][1]["customer"], "cus_M")
+        self.assertEqual(call("POST", "/api/billing/portal", b"api_key=fdi_wrong", {"Content-Type": "application/x-www-form-urlencoded"})[0], 401)
+        self.assertEqual(call("POST", "/api/billing/portal", b"", {"X-API-Key": key})[0], 200)         # header + JSON path unchanged
 
     # ---- Fly-Client-IP fix
     def test_anon_limit_uses_fly_client_ip_when_trusted(self):

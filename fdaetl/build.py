@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 from . import config as C
+from . import ledger
 from .common import first_cas, iso_date, source_type
 from .csvparse import clean_value
 from .load import load_dataset, gras_detail_docs, norm
@@ -153,7 +154,7 @@ CREATE TABLE build_info (key TEXT PRIMARY KEY, value TEXT);
 """
 
 
-def build(log=print):
+def build(log=print, run_id=None):
     man = json.loads((C.RAW / "manifest.json").read_text())
     C.DATA.mkdir(exist_ok=True)
     tmp = C.DB_PATH.with_suffix(".db.tmp")
@@ -161,7 +162,9 @@ def build(log=print):
         tmp.unlink()
     db = sqlite3.connect(tmp)
     db.executescript(SCHEMA_UNIFIED + SCHEMA_OTHER)
+    ledger.ensure_schema(db)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    run_id = run_id or ledger.make_run_id(now)
 
     # canonical GRAS response casing: most common spelling wins
     datasets = {s: load_dataset(s, man) for s in C.DATASETS}
@@ -276,30 +279,34 @@ def build(log=print):
     db.executemany("INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?)",
                    [(x["dataset"], x["record_id"], x["doc_type"], x["label"], x["url"], x["source_type"], x["found_in"], x["fetched_at"], x.get("url_raw")) for x in docs])
 
-    # change detection vs the previous database (see README: monthly refresh)
-    changes = []
+    # change detection vs the previous database (append-only change_events + legacy change_log)
     if C.DB_PATH.exists():
         old = sqlite3.connect(C.DB_PATH)
         try:
-            prev = {(a, b): c for a, b, c in old.execute("SELECT dataset, record_id, row_hash FROM substances")}
-            db.executemany("INSERT INTO change_log SELECT * FROM (SELECT ?,?,?,?)", [])  # no-op, keeps schema
             for row in old.execute("SELECT run_at, dataset, record_id, change FROM change_log"):
                 db.execute("INSERT INTO change_log VALUES (?,?,?,?)", row)
         except sqlite3.Error:
-            prev = {}
-        cur = {(a, b): c for a, b, c in db.execute("SELECT dataset, record_id, row_hash FROM substances")}
-        for k, h in cur.items():
-            if k not in prev:
-                changes.append((now, k[0], k[1], "added"))
-            elif prev[k] != h:
-                changes.append((now, k[0], k[1], "changed"))
-        for k in prev:
-            if k not in cur:
-                changes.append((now, k[0], k[1], "removed"))
-        db.executemany("INSERT INTO change_log VALUES (?,?,?,?)", changes)
+            pass
+        try:
+            ledger.copy_prior_ledger(old, db)
+            _, legacy_changes, _ = ledger.diff_substances(old, db, run_id=run_id, detected_at=now, started_at=now, log=log)
+            if legacy_changes:
+                db.executemany("INSERT INTO change_log VALUES (?,?,?,?)", legacy_changes)
+            log("change_log: %d changes vs previous build" % len(legacy_changes))
+        except sqlite3.Error as e:
+            log("change_events diff skipped: %s" % e)
+        # carry forward prior letters table so letters_extract can diff against it after DB replacement
+        try:
+            if old.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='letters'").fetchone():
+                from . import letters_extract as LE
+                db.executescript(LE.SCHEMA)
+                lrows = old.execute("SELECT * FROM letters").fetchall()
+                if lrows:
+                    db.executemany("INSERT INTO letters VALUES (%s)" % ",".join("?" * len(lrows[0])), lrows)
+        except sqlite3.Error:
+            pass
         old.close()
-        log("change_log: %d changes vs previous build" % len(changes))
-    for k, v in {"built_at": now, "pipeline": "fdaetl 0.1", "gras_detail_pages": str(len(gdetails)),
+    for k, v in {"built_at": now, "last_run_id": run_id, "pipeline": "fdaetl 0.1", "gras_detail_pages": str(len(gdetails)),
                  "source": C.BASE, "total_unified_rows": str(total_u),
                  "fcn_names_filled_from_env_fcn": str(n_fcn_name_fallback), "gras_filing_dates_filled_from_detail_pages": str(n_gras_filing_fallback),
                  "gras_intended_use_taken_from_detail_page": str(n_gras_use_from_detail)}.items():
@@ -308,3 +315,4 @@ def build(log=print):
     db.close()
     tmp.replace(C.DB_PATH)
     log("wrote %s (%d unified rows, %d documents)" % (C.DB_PATH, total_u, len(docs)))
+    return run_id

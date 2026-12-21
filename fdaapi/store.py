@@ -15,12 +15,30 @@ MAX_LIMIT = 100
 _local = threading.local()
 
 
+def reset_conn():
+    c = getattr(_local, "c", None)
+    if c is not None:
+        try:
+            c.close()
+        except Exception:
+            pass
+        _local.c = None
+    _local.db_path = None
+
+
 def conn():
     c = getattr(_local, "c", None)
-    if c is None:
-        c = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True, check_same_thread=False)
+    p = str(DB_PATH)
+    if c is None or getattr(_local, "db_path", None) != p:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+        c = sqlite3.connect("file:%s?mode=ro" % p, uri=True, check_same_thread=False)
         c.row_factory = sqlite3.Row
         _local.c = c
+        _local.db_path = p
     return c
 
 
@@ -175,17 +193,115 @@ def gras_notice(grn, include_letter_text=False, max_chars=20000):
     return rec
 
 
-def recent_changes(since=None, dataset=None, limit=50):
-    limit = max(1, min(int(limit or 50), 500))
+VALID_ENTITY_TYPES = ("substance", "letter", "document", "dataset", "state_law")
+VALID_CHANGES = ("added", "changed", "removed")
+
+
+def change_events(limit=200, offset=0):
+    if not has_table("change_events"):
+        return []
+    limit = max(1, min(int(limit or 200), 1000))
+    offset = max(0, int(offset or 0))
+    return _rows(
+        "SELECT event_id, run_id, entity_type, entity_id, dataset, cas, grn, change, field, "
+        "old_val, new_val, detected_at, source_url, as_of_date "
+        "FROM change_events ORDER BY detected_at DESC, event_id DESC LIMIT ? OFFSET ?",
+        (limit, offset),
+    )
+
+
+def refresh_runs(limit=20):
+    if not has_table("refresh_runs"):
+        return []
+    limit = max(1, min(int(limit or 20), 200))
+    return _rows(
+        "SELECT run_id, started_at, finished_at, datasets_checked, datasets_changed, events, notes "
+        "FROM refresh_runs ORDER BY started_at DESC LIMIT ?",
+        (limit,),
+    )
+
+
+def recent_changes(since=None, dataset=None, limit=50, detail=None, cas=None, grn=None, entity_type=None, change=None, offset=0):
+    try:
+        limit = max(1, min(int(limit if limit not in (None, "") else 50), 500))
+    except (TypeError, ValueError):
+        raise ValueError("limit must be an integer between 1 and 500")
+    try:
+        offset = int(offset if offset not in (None, "") else 0)
+    except (TypeError, ValueError):
+        raise ValueError("offset must be a non-negative integer")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    if detail not in (None, "", "summary", "fields"):
+        raise ValueError("detail must be 'fields' or 'summary'")
+    if entity_type not in (None, "") and entity_type not in VALID_ENTITY_TYPES:
+        raise ValueError("entity_type must be one of: %s" % ", ".join(VALID_ENTITY_TYPES))
+    if change not in (None, "") and change not in VALID_CHANGES:
+        raise ValueError("change must be one of: %s" % ", ".join(VALID_CHANGES))
+    if dataset:
+        known = set(dataset_names())
+        if dataset not in known:
+            raise ValueError("unknown dataset: %s. Use list_datasets / GET /v1/datasets for valid names." % dataset)
+    grn_norm = None
+    if grn not in (None, ""):
+        grn_norm = norm_grn(grn)
+        if grn_norm is None:
+            raise ValueError("grn must contain a number, e.g. 1232 or GRN 001232")
+
+    latest = _rows("SELECT record_id AS grn, substance_name, notifier, date_decision, status, letter_url FROM substances "
+                   "WHERE dataset='GRASNotices' AND date_decision IS NOT NULL ORDER BY date_decision DESC, CAST(record_id AS INTEGER) DESC LIMIT 10")
+
+    use_ledger = (detail == "fields") or any(v not in (None, "") for v in (cas, grn_norm, entity_type, change))
+    if use_ledger:
+        if not has_table("change_events"):
+            return {
+                "detail": "fields",
+                "total": 0,
+                "limit": limit,
+                "offset": offset,
+                "changes": [],
+                "note": "No change events recorded yet: the change ledger populates when a refresh build differs from the previous build.",
+                "latest_gras_decisions": latest,
+            }
+        where, args = [], []
+        if since:
+            where.append("detected_at >= ?"); args.append(since)
+        if dataset:
+            where.append("dataset = ?"); args.append(dataset)
+        if cas:
+            where.append("cas = ?"); args.append(cas.strip())
+        if grn_norm:
+            where.append("grn = ?"); args.append(grn_norm)
+        if entity_type:
+            where.append("entity_type = ?"); args.append(entity_type)
+        if change:
+            where.append("change = ?"); args.append(change)
+        w = (" WHERE " + " AND ".join(where)) if where else ""
+        total = conn().execute("SELECT COUNT(*) FROM change_events" + w, args).fetchone()[0]
+        ch = _rows(
+            "SELECT event_id, run_id, entity_type, entity_id, dataset, cas, grn, change, field, "
+            "old_val, new_val, detected_at, source_url, as_of_date "
+            "FROM change_events%s ORDER BY detected_at DESC, event_id DESC LIMIT ? OFFSET ?" % w,
+            args + [limit, offset],
+        )
+        note = None if ch else "No change events recorded yet: the change ledger populates when a refresh build differs from the previous build."
+        return {
+            "detail": "fields",
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "changes": ch,
+            "note": note,
+            "latest_gras_decisions": latest,
+        }
+
     where, args = [], []
     if since:
         where.append("run_at >= ?"); args.append(since)
     if dataset:
         where.append("dataset = ?"); args.append(dataset)
     w = (" WHERE " + " AND ".join(where)) if where else ""
-    ch = _rows("SELECT run_at, dataset, record_id, change FROM change_log%s ORDER BY run_at DESC, dataset, record_id LIMIT ?" % w, args + [limit])
-    latest = _rows("SELECT record_id AS grn, substance_name, notifier, date_decision, status, letter_url FROM substances "
-                   "WHERE dataset='GRASNotices' AND date_decision IS NOT NULL ORDER BY date_decision DESC, CAST(record_id AS INTEGER) DESC LIMIT 10")
+    ch = _rows("SELECT run_at, dataset, record_id, change FROM change_log%s ORDER BY run_at DESC, dataset, record_id LIMIT ? OFFSET ?" % w, args + [limit, offset])
     note = None if ch else "No changes recorded yet: change_log fills when a refresh build differs from the previous build."
     return {"changes": ch, "note": note, "latest_gras_decisions": latest}
 
