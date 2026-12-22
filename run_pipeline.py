@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FDA inventories ETL.  python3 run_pipeline.py [fetch|build|check|all|status|refresh|letters-fetch|letters-extract] [--use-cache] [--only SET ...] [--no-details] [--force]"""
+"""FDA inventories ETL.  python3 run_pipeline.py [fetch|build|check|all|status|refresh|letters-fetch|letters-extract|webhooks] [--use-cache] [--only SET ...] [--no-details] [--force]"""
 import argparse
 import sys
 
@@ -8,7 +8,7 @@ from fdaetl import fetch as F
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", nargs="?", default="all", choices=["fetch", "build", "check", "all", "status", "refresh", "letters-fetch", "letters-extract"])
+    ap.add_argument("stage", nargs="?", default="all", choices=["fetch", "build", "check", "all", "status", "refresh", "letters-fetch", "letters-extract", "webhooks"])
     ap.add_argument("--use-cache", action="store_true", help="reuse files already in data/raw (no network)")
     ap.add_argument("--only", nargs="*", help="limit fetch to these sets")
     ap.add_argument("--no-details", action="store_true", help="skip GRAS detail pages")
@@ -25,6 +25,12 @@ def main():
         from fdaetl import letters_extract
         letters_extract.main()
         return
+    if a.stage == "webhooks":
+        import json
+        from fdaapi import webhooks
+        res = webhooks.dispatch_pending()
+        print("webhooks:", json.dumps(res))
+        return 0
     if a.stage == "refresh":
         changed = F.check_updates()
         if not changed and not a.force:
@@ -37,6 +43,13 @@ def main():
         letters_extract.main(run_id=run_id)
         ledger.save_snapshot(run_id=run_id)
         checks.run()
+        try:
+            import json
+            from fdaapi import webhooks
+            res = webhooks.dispatch_pending()
+            print("webhooks:", json.dumps(res))
+        except Exception as e:
+            print("webhooks dispatch warning:", repr(e))
         return 0
     if a.stage in ("fetch", "all"):
         F.fetch_all(use_cache=a.use_cache, only=a.only, details=not a.no_details)

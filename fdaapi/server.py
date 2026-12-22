@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
-from . import store, keys, mcp, brand, billing
+from . import store, keys, mcp, brand, billing, webhooks
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / "site" / "public"
@@ -26,7 +26,7 @@ def openapi():
     return {"openapi": "3.1.0",
             "info": {"title": brand.NAME + " API: FDA food ingredient & packaging inventories (unofficial)", "version": "0.3.0", "description": store.DISCLAIMER +
                      " Read-only. Send your key as 'Authorization: Bearer <key>' or 'X-API-Key'. Without a key: 30 calls/day per IP. Free key: 1,000 calls/month, 30/minute (get one at /#free-key). "
-                     "Pro: 10,000 calls/month, 120/minute. Team: 50,000 calls/month, 300/minute, CSV export. Paid plans: labelclerk.com/billing/plans/. At the limit the API returns 429."},
+                     "Pro: 10,000 calls/month, 120/minute, FDA change webhooks (up to 5). Team: 50,000 calls/month, 300/minute, FDA change webhooks (up to 20), CSV export. Paid plans: labelclerk.com/billing/plans/. At the limit the API returns 429."},
             "servers": [{"url": "/"}],
             "components": {"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}, "apiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}},
             "security": [{}, {"bearer": []}, {"apiKey": []}],
@@ -63,6 +63,22 @@ def openapi():
                     ], "responses": resp("changes[], latest_gras_decisions[]")}},
                 "/v1/export/{dataset}.csv": {"get": {"summary": "Bulk CSV export (Team plan only)", "operationId": "exportDataset",
                     "parameters": [{"name": "dataset", "in": "path", "required": True, "schema": {"type": "string"}}], "responses": {"200": {"description": "CSV"}, "403": {"description": "Tier does not include export"}}}},
+                "/v1/webhooks": {
+                    "get": {"summary": "List your FDA change webhooks (Pro & Team plans)", "operationId": "listWebhooks",
+                        "responses": {"200": {"description": "webhooks[], limit"}, "401": {"description": "Unknown API key"}, "403": {"description": "Paid plan required"}}},
+                    "post": {"summary": "Create an HTTPS FDA change webhook with optional datasets, cas, or grn filters (Pro: up to 5, Team: up to 20). Signing secret is shown once.", "operationId": "createWebhook",
+                        "responses": {"201": {"description": "webhook (with one-time secret)"}, "400": {"description": "Invalid URL or filter"}, "401": {"description": "Unknown API key"}, "403": {"description": "Paid plan required or quota reached"}}},
+                },
+                "/v1/webhooks/{id}": {
+                    "delete": {"summary": "Delete one of your webhooks (Pro & Team plans)", "operationId": "deleteWebhook",
+                        "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                        "responses": {"200": {"description": "deleted"}, "401": {"description": "Unknown API key"}, "403": {"description": "Paid plan required"}, "404": {"description": "Webhook not found"}}},
+                },
+                "/v1/webhooks/{id}/test": {
+                    "post": {"summary": "Send a signed test ping payload to one of your webhooks (Pro & Team plans)", "operationId": "testWebhook",
+                        "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                        "responses": {"200": {"description": "delivered, status_code, error, delivery_id"}, "401": {"description": "Unknown API key"}, "403": {"description": "Paid plan required"}, "404": {"description": "Webhook not found"}}},
+                },
                 "/mcp": {"post": {"summary": "MCP Streamable HTTP endpoint (JSON-RPC 2.0). Each tools/call counts as one call against your key.", "operationId": "mcp", "responses": {"200": {"description": "JSON-RPC response"}}}},
                 "/api/keys/free": {"post": {"summary": "Get a free API key (1,000 calls/month). Body: email, agree=true. One active free key per email; 3 keys per IP per day. The key is shown once.", "operationId": "freeKey",
                     "responses": {"200": {"description": "key (shown once)"}, "400": {"description": "Bad email or terms not accepted"}, "409": {"description": "This email already has a free key"}, "429": {"description": "Too many signups from this address today"}}}},
@@ -271,8 +287,8 @@ class H(BaseHTTPRequestHandler):
             cards = []
             for plan, lbl, price, calls in billing.monthly_plans():
                 amount = price.replace(" per month", "")
-                extra = ('<li>10,000 calls a month</li><li>Up to 120 calls a minute</li><li>Commercial use</li><li>Email support</li>' if plan == "pro" else
-                         '<li>50,000 calls a month</li><li>Up to 300 calls a minute</li><li>Everything in Pro</li><li>CSV export of every inventory</li>')
+                extra = ('<li>10,000 calls a month</li><li>Up to 120 calls a minute</li><li>FDA change webhooks (up to 5 endpoints)</li><li>Commercial use</li><li>Email support</li>' if plan == "pro" else
+                         '<li>50,000 calls a month</li><li>Up to 300 calls a minute</li><li>FDA change webhooks (up to 20 endpoints)</li><li>Everything in Pro</li><li>CSV export of every inventory</li>')
                 cards.append('<div class="tier"><h2>%s</h2><p class="price">%s<small> a month</small></p><p class="sub">Billed monthly, cancel any time</p><ul>%s</ul>'
                              "<form class='cta' method=post action='/api/billing/checkout'><input type=hidden name=plan value='%s'><input type=hidden name=interval value=month>"
                              '<button class="btn" type=submit>Subscribe to %s<span class="sr"> (%s, opens Stripe Checkout)</span></button></form></div>'
@@ -336,6 +352,11 @@ class H(BaseHTTPRequestHandler):
                     detail=qs.get("detail"), cas=qs.get("cas"), grn=qs.get("grn"),
                     entity_type=qs.get("entity_type"), change=qs.get("change"), offset=qs.get("offset", 0),
                 )
+            elif path == "/v1/webhooks":
+                if info["tier"] not in webhooks.PAID_TIERS:
+                    return self._send(403, {"error": "FDA change webhooks are available on the Pro ($29/mo) and Team ($79/mo) plans. Upgrade at /billing/plans/.", "plans_url": "/billing/plans/", "meta": store.meta()}, headers=hdr)
+                raw_key = self._key()
+                data = {"webhooks": webhooks.list_webhooks(keys.h(raw_key)), "limit": webhooks.PAID_TIERS[info["tier"]]}
             elif re.fullmatch(r"/v1/export/[^/]+\.csv", path):
                 if info["tier"] != "bulk":
                     return self._send(403, {"error": "Bulk CSV export is part of the Team plan ($79/mo; see labelclerk.com/billing/plans/).", "meta": store.meta()}, headers=hdr)
@@ -373,6 +394,8 @@ class H(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/mcp":
             return self.mcp_post()
+        if path == "/v1/webhooks" or re.fullmatch(r"/v1/webhooks/\d+/test", path):
+            return self.webhooks_post(path)
         if path == "/api/keys/free":
             return self.free_key_post()
         if path.startswith(("/api/stripe/", "/api/billing/")):
@@ -472,9 +495,64 @@ class H(BaseHTTPRequestHandler):
                 return self._send(502, {"error": "Billing is unavailable right now."})
         return self._send(404, {"error": "Not found"})
 
+    def webhooks_post(self, path):
+        lim = self._limit()
+        if not lim:
+            return
+        info, hdr = lim
+        if info["tier"] not in webhooks.PAID_TIERS:
+            return self._send(403, {"error": "FDA change webhooks are available on the Pro ($29/mo) and Team ($79/mo) plans. Upgrade at /billing/plans/.", "plans_url": "/billing/plans/", "meta": store.meta()}, headers=hdr)
+        key_hash = keys.h(self._key())
+        m_test = re.fullmatch(r"/v1/webhooks/(\d+)/test", path)
+        if m_test:
+            wh_id = int(m_test.group(1))
+            res = webhooks.send_test_ping(key_hash, wh_id)
+            if res is None:
+                return self._send(404, {"error": "Webhook not found.", "meta": store.meta()}, headers=hdr)
+            res["meta"] = store.meta()
+            return self._send(200, res, headers=hdr)
+        try:
+            raw = self._body(50000)
+            d = json.loads(raw or b"{}")
+            if not isinstance(d, dict):
+                raise ValueError("JSON body must be an object.")
+        except ValueError as e:
+            return self._send(400, {"error": "Invalid JSON body: %s" % e, "meta": store.meta()}, headers=hdr)
+        allowed_fields = {"url", "datasets", "cas", "grn"}
+        unknown = sorted(set(d) - allowed_fields)
+        if unknown:
+            return self._send(400, {"error": "Unknown field(s): %s. Valid fields: url, datasets, cas, grn." % ", ".join(unknown), "meta": store.meta()}, headers=hdr)
+        if not d.get("url"):
+            return self._send(400, {"error": "Field 'url' is required.", "meta": store.meta()}, headers=hdr)
+        try:
+            wh = webhooks.create_webhook(
+                key_hash, info["tier"], d.get("url"),
+                datasets=d.get("datasets"), cas=d.get("cas"), grn=d.get("grn"),
+            )
+        except PermissionError as e:
+            return self._send(403, {"error": str(e), "plans_url": "/billing/plans/", "meta": store.meta()}, headers=hdr)
+        except ValueError as e:
+            return self._send(400, {"error": str(e), "meta": store.meta()}, headers=hdr)
+        hdr["Cache-Control"] = "no-store"
+        return self._send(201, {"webhook": wh, "note": "Save this signing secret now; it is shown only once.", "meta": store.meta()}, headers=hdr)
+
     def do_DELETE(self):
-        if urlparse(self.path).path == "/mcp":
+        path = urlparse(self.path).path
+        if path == "/mcp":
             return self._send(405, {"error": "Sessions are stateless here."}, headers={"Allow": "POST"})
+        m = re.fullmatch(r"/v1/webhooks/(\d+)", path)
+        if m:
+            lim = self._limit()
+            if not lim:
+                return
+            info, hdr = lim
+            if info["tier"] not in webhooks.PAID_TIERS:
+                return self._send(403, {"error": "FDA change webhooks are available on the Pro ($29/mo) and Team ($79/mo) plans. Upgrade at /billing/plans/.", "plans_url": "/billing/plans/", "meta": store.meta()}, headers=hdr)
+            wh_id = int(m.group(1))
+            ok = webhooks.delete_webhook(keys.h(self._key()), wh_id)
+            if not ok:
+                return self._send(404, {"error": "Webhook not found.", "meta": store.meta()}, headers=hdr)
+            return self._send(200, {"deleted": True, "id": wh_id, "meta": store.meta()}, headers=hdr)
         return self._send(404, {"error": "Not found"})
 
     def mcp_post(self):
