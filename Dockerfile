@@ -3,6 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils &
 WORKDIR /app
 COPY fdaetl fdaetl
 COPY fdaapi fdaapi
+COPY scripts scripts
 COPY serve.py run_pipeline.py brand.json ./
 COPY data/fda.db data/fda.db
 ENV HOST=0.0.0.0 PORT=8080 QUIET=1

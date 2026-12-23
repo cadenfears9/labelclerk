@@ -255,7 +255,35 @@ class H(BaseHTTPRequestHandler):
             return self.billing_page(path.rstrip("/").rsplit("/", 1)[1])
         if path.rstrip("/") == "/search":
             return self.search_page(qs)
+        if path.rstrip("/") == "/alerts/unsubscribe":
+            return self.alerts_unsubscribe(qs, confirm=False)
         return self.static(path)
+
+    def alerts_unsubscribe(self, qs, confirm):
+        """Unsubscribe link carried in every digest email (/alerts/unsubscribe/?token=...).
+        GET only shows a confirm button, so mail scanners that prefetch links cannot unsubscribe anyone by accident.
+        POST turns the one alert off (also what RFC 8058 one-click sends). No API key needed; the random token is the only credential."""
+        import html as _h
+        token = (qs.get("token") or "").strip()
+        nostore = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex"}
+        valid = bool(re.fullmatch(r"[A-Za-z0-9_-]{16,64}", token))
+        if confirm and valid:
+            res = alerts.unsubscribe(token)
+        else:
+            res = "confirm" if valid else None
+        if res is None:
+            code, body = 404, "<h1>Unsubscribe link not recognized</h1><p>This link is incomplete or no longer valid. Email <a href='mailto:hello@labelclerk.com'>hello@labelclerk.com</a> and I will remove the alert for you.</p>"
+        elif res == "confirm":
+            code, body = 200, ("<h1>Unsubscribe from this alert</h1><p>Stop sending this Label Clerk change-alert digest?</p>"
+                               "<form method=post action='/alerts/unsubscribe/'><input type=hidden name=token value='%s'><button type=submit>Unsubscribe</button></form>" % _h.escape(token))
+        elif res == "already_off":
+            code, body = 200, "<h1>Already unsubscribed</h1><p>This alert is already turned off. No more digests will be sent for it.</p>"
+        else:
+            code, body = 200, "<h1>Unsubscribed</h1><p>This alert is turned off. No more digests will be sent for it.</p>"
+        page = ("<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta name=robots content=noindex>"
+                "<title>Unsubscribe | Label Clerk</title><main style='font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem'>%s"
+                "<p><a href='/alerts/'>Back to alerts</a></p></main></html>" % body)
+        return self._send(code, page, "text/html; charset=utf-8", nostore)
 
     def search_page(self, qs):
         """Server-rendered site search (/search/?q=...), including a no-JavaScript empty page. Reads SQLite directly; not counted as an API call."""
@@ -462,6 +490,16 @@ class H(BaseHTTPRequestHandler):
             return self.alerts_post(path)
         if path == "/api/keys/free":
             return self.free_key_post()
+        if path.rstrip("/") == "/alerts/unsubscribe":
+            try:
+                raw = self._body(20000)
+                form = {k: v[0] for k, v in parse_qs(raw.decode("utf-8", "replace")).items()}
+            except ValueError:
+                form = {}
+            qs = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            if form.get("token"):
+                qs["token"] = form["token"]
+            return self.alerts_unsubscribe(qs, confirm=True)
         if path.startswith(("/api/stripe/", "/api/billing/")):
             return self.billing_post(path)
         if path == "/api/waitlist":

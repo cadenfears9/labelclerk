@@ -8,6 +8,7 @@ import json
 import os
 import re
 import smtplib
+import secrets
 import sqlite3
 import sys
 import urllib.error
@@ -56,7 +57,8 @@ def _db(keys_db=None):
         "  active INTEGER NOT NULL DEFAULT 1,"
         "  created_at TEXT NOT NULL,"
         "  last_sent_at TEXT,"
-        "  consecutive_failures INTEGER NOT NULL DEFAULT 0"
+        "  consecutive_failures INTEGER NOT NULL DEFAULT 0,"
+        "  unsubscribe_token TEXT"
         ");"
         "CREATE INDEX IF NOT EXISTS ix_email_alerts_key ON email_alerts(key_id);"
         "CREATE INDEX IF NOT EXISTS ix_email_alerts_active ON email_alerts(active, cadence);"
@@ -73,6 +75,9 @@ def _db(keys_db=None):
         ");"
         "CREATE INDEX IF NOT EXISTS ix_email_alert_deliveries_alert ON email_alert_deliveries(alert_id, id DESC);"
     )
+    if "unsubscribe_token" not in [r[1] for r in c.execute("PRAGMA table_info(email_alerts)")]:   # databases created before unsubscribe links
+        c.execute("ALTER TABLE email_alerts ADD COLUMN unsubscribe_token TEXT")
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_email_alerts_unsub ON email_alerts(unsubscribe_token) WHERE unsubscribe_token IS NOT NULL")
     c.commit()
     return c
 
@@ -168,6 +173,7 @@ def _row_to_dict(r, deliveries=None):
         "created_at": r["created_at"],
         "last_sent_at": r["last_sent_at"],
         "consecutive_failures": r["consecutive_failures"],
+        "unsubscribe_token": r["unsubscribe_token"] if "unsubscribe_token" in r.keys() else None,
     }
     if deliveries is not None:
         d["recent_deliveries"] = deliveries
@@ -360,6 +366,47 @@ def _query_digest_items(alert, fda_db=None, since=None):
         conn.close()
 
 
+def unsubscribe_url(token):
+    """Public one-alert unsubscribe link carried in every digest. The token is random per alert and reveals nothing about the key."""
+    return "%s/alerts/unsubscribe/?token=%s" % (SITE_URL, token) if token else None
+
+
+def unsubscribe_headers(token):
+    """RFC 2369 / RFC 8058 headers so mail clients show a native Unsubscribe button. Empty if the alert has no token."""
+    url = unsubscribe_url(token)
+    if not url:
+        return {}
+    return {"List-Unsubscribe": "<%s>" % url, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"}
+
+
+def ensure_unsubscribe_token(c, alert_id):
+    """Return the alert's unsubscribe token, creating one on first use (covers alerts created before this feature)."""
+    r = c.execute("SELECT unsubscribe_token FROM email_alerts WHERE id=?", (int(alert_id),)).fetchone()
+    if r and r[0]:
+        return r[0]
+    tok = secrets.token_urlsafe(24)
+    c.execute("UPDATE email_alerts SET unsubscribe_token=? WHERE id=?", (tok, int(alert_id)))
+    return tok
+
+
+def unsubscribe(token, keys_db=None):
+    """Turn off the one alert that owns this token. Returns 'unsubscribed', 'already_off', or None for an unknown/invalid token."""
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", token):
+        return None
+    c = _db(keys_db)
+    try:
+        r = c.execute("SELECT id, active FROM email_alerts WHERE unsubscribe_token=?", (token,)).fetchone()
+        if not r:
+            return None
+        if not r[1]:
+            return "already_off"
+        c.execute("UPDATE email_alerts SET active=0 WHERE id=?", (r[0],))
+        c.commit()
+        return "unsubscribed"
+    finally:
+        c.close()
+
+
 def render_digest(alert, events, catalysts, state_rules, as_of_date=None):
     """Render plain-text and HTML 'what changed' digest. Returns (subject, text_body, html_body, item_count)."""
     as_of = as_of_date or _today()
@@ -414,6 +461,10 @@ def render_digest(alert, events, catalysts, state_rules, as_of_date=None):
     lines.append("")
     lines.append(store.DISCLAIMER)
     lines.append("Not legal counsel; confirm current statute and court status directly at the linked official sources.")
+    unsub = unsubscribe_url(alert.get("unsubscribe_token"))
+    if unsub:
+        lines.append("")
+        lines.append("Unsubscribe from this alert: %s" % unsub)
     text_body = "\n".join(lines)
 
     E = html.escape
@@ -452,15 +503,15 @@ def render_digest(alert, events, catalysts, state_rules, as_of_date=None):
         % (SITE_URL, SITE_URL, SITE_URL)
     )
     parts.append(
-        '<p style="margin-top:16px;padding-top:12px;border-top:1px solid #d5ddd9;font-size:12px;color:#52615a;">%s Not legal counsel; confirm current statute and court status directly at the linked official sources.</p>'
-        % E(store.DISCLAIMER)
+        '<p style="margin-top:16px;padding-top:12px;border-top:1px solid #d5ddd9;font-size:12px;color:#52615a;">%s Not legal counsel; confirm current statute and court status directly at the linked official sources.%s</p>'
+        % (E(store.DISCLAIMER), (' <a href="%s">Unsubscribe from this alert</a>.' % E(unsub)) if unsub else "")
     )
     parts.append("</div></body></html>")
     html_body = "".join(parts)
     return subject, text_body, html_body, item_count
 
 
-def send_email(to_email, subject, text_body, html_body, transport=None):
+def send_email(to_email, subject, text_body, html_body, transport=None, headers=None):
     """Pluggable $0 transport. Defaults safely to 'dry_run' when ALERT_EMAIL_TRANSPORT is unset."""
     mode = (transport or os.environ.get("ALERT_EMAIL_TRANSPORT") or "dry_run").strip().lower()
     if mode not in VALID_TRANSPORTS:
@@ -481,6 +532,8 @@ def send_email(to_email, subject, text_body, html_body, transport=None):
         msg["To"] = to_email
         msg.set_content(text_body)
         msg.add_alternative(html_body, subtype="html")
+        for hk, hv in (headers or {}).items():
+            msg[hk] = hv
         try:
             with smtplib.SMTP(host, port, timeout=15) as s:
                 s.starttls()
@@ -494,13 +547,16 @@ def send_email(to_email, subject, text_body, html_body, transport=None):
         api_key = os.environ.get("RESEND_API_KEY", "").strip()
         if not api_key:
             return {"status": "failed", "transport": "resend", "error": "RESEND_API_KEY is not configured"}
-        payload = json.dumps({
+        payload = {
             "from": from_email,
             "to": [to_email],
             "subject": subject,
             "text": text_body,
             "html": html_body,
-        }).encode("utf-8")
+        }
+        if headers:
+            payload["headers"] = dict(headers)
+        payload = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             "https://api.resend.com/emails",
             data=payload,
@@ -526,9 +582,10 @@ def send_test_alert(key_hash, alert_id, keys_db=None, fda_db=None, transport=Non
         if not row:
             return None
         alert = _row_to_dict(row)
+        alert["unsubscribe_token"] = ensure_unsubscribe_token(c, alert["id"])
         events, catalysts, state_rules, as_of = _query_digest_items(alert, fda_db=fda_db, since=None)
         subject, text_body, html_body, item_count = render_digest(alert, events, catalysts, state_rules, as_of_date=as_of)
-        res = send_email(alert["email"], "[Test] " + subject, text_body, html_body, transport=transport)
+        res = send_email(alert["email"], "[Test] " + subject, text_body, html_body, transport=transport, headers=unsubscribe_headers(alert["unsubscribe_token"]))
         now = _now()
         c.execute(
             "INSERT INTO email_alert_deliveries (alert_id, run_id, cadence, status, item_count, subject, error, created_at) "
@@ -554,6 +611,7 @@ def send_test_alert(key_hash, alert_id, keys_db=None, fda_db=None, transport=Non
 def run_digests(cadence="daily", dry_run=False, keys_db=None, fda_db=None, since=None, run_id=None):
     clean_cadence = validate_cadence(cadence)
     transport = "dry_run" if dry_run else None
+    keys.expire_trials()   # complimentary Pro trials past their end date drop to Free and their alerts pause before any digest goes out
     rid = run_id or ("alerts-%s-%s" % (clean_cadence, datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")))
     default_lookback_days = 1 if clean_cadence == "daily" else 7
     default_since = (datetime.now(timezone.utc) - timedelta(days=default_lookback_days)).isoformat()
@@ -568,6 +626,7 @@ def run_digests(cadence="daily", dry_run=False, keys_db=None, fda_db=None, since
         for row in rows:
             summary["processed"] += 1
             alert = _row_to_dict(row)
+            alert["unsubscribe_token"] = ensure_unsubscribe_token(c, alert["id"])
             eff_since = since or alert.get("last_sent_at") or default_since
             events, catalysts, state_rules, as_of = _query_digest_items(alert, fda_db=fda_db, since=eff_since)
             subject, text_body, html_body, item_count = render_digest(alert, events, catalysts, state_rules, as_of_date=as_of)
@@ -581,7 +640,7 @@ def run_digests(cadence="daily", dry_run=False, keys_db=None, fda_db=None, since
                 summary["skipped_empty"] += 1
                 continue
 
-            res = send_email(alert["email"], subject, text_body, html_body, transport=transport)
+            res = send_email(alert["email"], subject, text_body, html_body, transport=transport, headers=unsubscribe_headers(alert["unsubscribe_token"]))
             st = res["status"]
             c.execute(
                 "INSERT INTO email_alert_deliveries (alert_id, run_id, cadence, status, item_count, subject, error, created_at) "

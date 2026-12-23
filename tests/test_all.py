@@ -105,9 +105,9 @@ class T(unittest.TestCase):
         k = keys.create("free", "quota")
         ok = [keys.check(k, "x")[0] for _ in range(25)]
         self.assertTrue(all(ok))
-        # exhaust monthly free quota (100) at a different minute to skip burst limit
+        # exhaust monthly free quota (1,000) at a different minute to skip burst limit
         t = time.time()
-        res = [keys.check(k, "x", now=t + 60 * (i + 1))[0] for i in range(80)]
+        res = [keys.check(k, "x", now=t + 60 * (i + 1))[0] for i in range(980)]
         self.assertEqual(res.count(False), 5)
 
     def test_openapi_and_static(self):
@@ -152,6 +152,7 @@ class T(unittest.TestCase):
         self.assertEqual(len(lines[1]["result"]["structuredContent"]["datasets"]), 18)
 
 
+
 class TestStdioWithoutLocalDb(unittest.TestCase):
     def test_stdio_introspection_without_db(self):
         import shutil, tempfile
@@ -165,7 +166,6 @@ class TestStdioWithoutLocalDb(unittest.TestCase):
             lines = [json.loads(l) for l in p.stdout.splitlines()]
             self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "label-clerk")
             self.assertEqual(len(lines[1]["result"]["tools"]), 7)
-
 
 if __name__ == "__main__":
     unittest.main()
