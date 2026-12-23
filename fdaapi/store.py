@@ -173,6 +173,7 @@ def record(dataset, record_id, include_raw=True):
         out["original_fields"] = raw_row(dataset, str(record_id))
     if dataset == "GRASNotices":
         out["letters"] = letters(str(record_id))
+    out["state_rules"] = state_rules_for_substance(cas_number=r[0].get("cas_number"), dataset=dataset, record_id=str(record_id))
     return out
 
 
@@ -308,3 +309,159 @@ def recent_changes(since=None, dataset=None, limit=50, detail=None, cas=None, gr
 
 def export_rows(dataset):
     return _rows("SELECT %s FROM substances WHERE dataset=? ORDER BY record_id" % ",".join(SUB_COLS), (dataset,))
+
+
+STATE_LAWS_DISCLAIMER = (
+    "Unofficial reference lookup compiled from public FDA and state legislative records. "
+    "Not legal counsel; always confirm current text and court status against the linked official source."
+)
+
+
+def state_rules_for_substance(cas_number=None, dataset=None, record_id=None):
+    if not has_table("state_additive_rules"):
+        return []
+    where, args = [], []
+    if cas_number:
+        where.append("cas_number = ?")
+        args.append(str(cas_number).strip())
+    if dataset and record_id:
+        where.append("matched_substance_id = ?")
+        args.append("%s:%s" % (dataset, record_id))
+    if not where:
+        return []
+    return _rows(
+        "SELECT id, jurisdiction, state_code, bill_or_citation, title, status, effective_date, scope, "
+        "substance_name, cas_number, matched_substance_id, source_url, status_as_of, summary "
+        "FROM state_additive_rules WHERE " + " OR ".join(where) + " ORDER BY effective_date ASC, jurisdiction ASC",
+        args,
+    )
+
+
+def state_laws(state=None, jurisdiction=None, cas=None, q=None, effective_before=None, effective_after=None, limit=100, offset=0):
+    if not has_table("state_additive_rules"):
+        return {
+            "total": 0,
+            "limit": int(limit or 100),
+            "offset": int(offset or 0),
+            "status_as_of": None,
+            "disclaimer": STATE_LAWS_DISCLAIMER,
+            "results": [],
+        }
+    where, args = [], []
+    st = (state or jurisdiction or "").strip()
+    if st:
+        where.append("(lower(jurisdiction) = ? OR lower(state_code) = ?)")
+        args += [st.lower(), st.lower()]
+    if cas:
+        where.append("cas_number = ?")
+        args.append(cas.strip())
+    if q:
+        like = "%" + q.strip() + "%"
+        where.append("(substance_name LIKE ? OR bill_or_citation LIKE ? OR title LIKE ? OR summary LIKE ? OR cas_number = ?)")
+        args += [like, like, like, like, q.strip()]
+    if effective_before:
+        v = effective_before.strip()
+        if not re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", v):
+            raise ValueError("effective_before must be YYYY, YYYY-MM or YYYY-MM-DD")
+        where.append("effective_date <= ?")
+        args.append(v + "\uffff" if len(v) < 10 else v)
+    if effective_after:
+        v = effective_after.strip()
+        if not re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", v):
+            raise ValueError("effective_after must be YYYY, YYYY-MM or YYYY-MM-DD")
+        where.append("effective_date >= ?")
+        args.append(v)
+    limit = max(1, min(int(limit or 100), 500))
+    offset = max(0, int(offset or 0))
+    w = (" WHERE " + " AND ".join(where)) if where else ""
+    total = conn().execute("SELECT COUNT(*) FROM state_additive_rules" + w, args).fetchone()[0]
+    rows = _rows(
+        "SELECT id, jurisdiction, state_code, bill_or_citation, title, status, effective_date, scope, "
+        "substance_name, cas_number, matched_substance_id, source_url, status_as_of, summary "
+        "FROM state_additive_rules%s ORDER BY effective_date ASC, jurisdiction ASC, substance_name ASC LIMIT ? OFFSET ?" % w,
+        args + [limit, offset],
+    )
+    bi = build_info()
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "status_as_of": bi.get("state_laws_status_as_of") or (rows[0]["status_as_of"] if rows else None),
+        "disclaimer": STATE_LAWS_DISCLAIMER,
+        "results": rows,
+    }
+
+
+def catalysts(jurisdiction=None, cas=None, date_from=None, date_to=None, limit=50):
+    if not has_table("regulatory_catalysts"):
+        return {"total": 0, "status_as_of": None, "disclaimer": STATE_LAWS_DISCLAIMER, "results": []}
+    where, args = [], []
+    if jurisdiction:
+        where.append("lower(jurisdiction) LIKE ?")
+        args.append("%" + jurisdiction.strip().lower() + "%")
+    if date_from:
+        v = date_from.strip()
+        if not re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", v):
+            raise ValueError("date_from must be YYYY, YYYY-MM or YYYY-MM-DD")
+        where.append("catalyst_date >= ?")
+        args.append(v)
+    if date_to:
+        v = date_to.strip()
+        if not re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", v):
+            raise ValueError("date_to must be YYYY, YYYY-MM or YYYY-MM-DD")
+        where.append("catalyst_date <= ?")
+        args.append(v + "\uffff" if len(v) < 10 else v)
+    limit = max(1, min(int(limit or 50), 200))
+    w = (" WHERE " + " AND ".join(where)) if where else ""
+    rows = _rows(
+        "SELECT id, catalyst_date, jurisdiction, title, citation, affected_substances_json, source_url, status_as_of, summary "
+        "FROM regulatory_catalysts%s ORDER BY catalyst_date ASC LIMIT ?" % w,
+        args + [limit],
+    )
+    out = []
+    cas_clean = cas.strip() if cas else None
+    for r in rows:
+        subs = json.loads(r.pop("affected_substances_json") or "[]")
+        r["affected_substances"] = subs
+        if cas_clean and not any((s.get("cas_number") or "") == cas_clean for s in subs):
+            continue
+        out.append(r)
+    bi = build_info()
+    return {
+        "total": len(out),
+        "status_as_of": bi.get("state_laws_status_as_of") or (out[0]["status_as_of"] if out else None),
+        "disclaimer": STATE_LAWS_DISCLAIMER,
+        "results": out,
+    }
+
+
+def substance_by_id(substance_id):
+    """Resolve a substance by 'Dataset:record_id', CAS number, or record_id, enriched with state_rules."""
+    sid = (substance_id or "").strip()
+    if not sid:
+        return None
+    if ":" in sid:
+        ds, rid = sid.split(":", 1)
+        rec = record(ds, rid)
+        if rec:
+            rec["id"] = "%s:%s" % (ds, rid)
+        return rec
+    if re.fullmatch(r"\d{2,7}-\d{2}-\d", sid):
+        rows = _rows("SELECT %s FROM substances WHERE cas_number=? ORDER BY dataset, record_id" % ",".join(SUB_COLS), (sid,))
+        if not rows:
+            return None
+        return {
+            "id": sid,
+            "cas_number": sid,
+            "record": rows[0],
+            "records": rows,
+            "state_rules": state_rules_for_substance(cas_number=sid),
+        }
+    rows = _rows("SELECT %s FROM substances WHERE record_id=? ORDER BY dataset, record_id" % ",".join(SUB_COLS), (sid,))
+    if not rows:
+        return None
+    r0 = rows[0]
+    rec = record(r0["dataset"], r0["record_id"])
+    if rec:
+        rec["id"] = "%s:%s" % (r0["dataset"], r0["record_id"])
+    return rec

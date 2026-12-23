@@ -314,5 +314,7 @@ def build(log=print, run_id=None):
     db.commit()
     db.close()
     tmp.replace(C.DB_PATH)
+    from . import state_laws
+    state_laws.load_into_db(db_path=C.DB_PATH, log=log)
     log("wrote %s (%d unified rows, %d documents)" % (C.DB_PATH, total_u, len(docs)))
     return run_id

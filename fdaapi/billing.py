@@ -13,7 +13,7 @@ Tables live in the same SQLite file as the API keys (KEYS_DB, on the Fly volume)
 """
 import hashlib, hmac, json, os, sqlite3, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
-from . import keys, webhooks
+from . import keys, webhooks, alerts
 
 API = "https://api.stripe.com/v1"
 TOLERANCE = 300            # seconds a signed timestamp may differ from now (replay window)
@@ -45,9 +45,9 @@ def monthly_plans():
     have = {(t, i) for t, i in price_map().values()}
     out = []
     if ("pro", "month") in have:
-        out.append(("pro", "Pro", "$29 per month", "10,000 calls a month, 120 a minute, FDA change webhooks, commercial use"))
+        out.append(("pro", "Pro", "$29 per month", "10,000 calls a month, 120 a minute, FDA change webhooks & email alerts, commercial use"))
     if ("bulk", "month") in have:
-        out.append(("team", "Team", "$79 per month", "50,000 calls a month, 300 a minute, FDA change webhooks, bulk CSV export"))
+        out.append(("team", "Team", "$79 per month", "50,000 calls a month, 300 a minute, FDA change webhooks & email alerts, bulk CSV export"))
     return out
 
 
@@ -152,6 +152,7 @@ def _downgrade(c, key_hash):
     if not key_hash:
         return "none"
     webhooks.pause_for_key(c, key_hash)
+    alerts.pause_for_key(c, key_hash)
     try:
         c.execute("UPDATE api_keys SET tier='free', active=1 WHERE key_hash=?", (key_hash,))
         return "free"

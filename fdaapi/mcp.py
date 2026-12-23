@@ -79,6 +79,26 @@ def tools():
              "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
              "offset": {"type": "integer", "minimum": 0, "default": 0}}, "additionalProperties": False},
          "annotations": RO},
+        {"name": "list_state_laws", "title": "List US state food-additive laws",
+         "description": "Enacted US state food-additive statutes and effective dates linked by CAS number to FDA substance records, with explicit status_as_of date and primary .gov legislative source URLs.",
+         "inputSchema": {"type": "object", "properties": {
+             "state": {"type": "string", "description": "State name or 2-letter code, e.g. CA, California, VA, WV, TX, LA."},
+             "cas": {"type": "string", "description": "Exact CAS Registry Number, e.g. 16423-68-0."},
+             "query": {"type": "string", "description": "Free text over substance name, bill number, or summary."},
+             "effective_before": {"type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD (inclusive)."},
+             "effective_after": {"type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD (inclusive)."},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+             "offset": {"type": "integer", "minimum": 0, "default": 0}}, "additionalProperties": False},
+         "annotations": RO},
+        {"name": "upcoming_catalysts", "title": "Upcoming regulatory catalysts",
+         "description": "Upcoming and recent federal FDA and US state food-additive milestone dates (such as Jan 1 CA AB 418, Jan 8 FDA GRAS comment deadline, Jan 15 FDA Red No. 3 revocation) with status_as_of date and official .gov citations.",
+         "inputSchema": {"type": "object", "properties": {
+             "jurisdiction": {"type": "string", "description": "Jurisdiction filter, e.g. California or Federal."},
+             "cas": {"type": "string", "description": "Exact CAS Registry Number, e.g. 16423-68-0."},
+             "date_from": {"type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD (inclusive)."},
+             "date_to": {"type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD (inclusive)."},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}, "additionalProperties": False},
+         "annotations": RO},
     ]
 
 
@@ -137,6 +157,17 @@ def call_tool_remote(name, a):
             "cas": a.get("cas"), "grn": a.get("grn"), "entity_type": a.get("entity_type"),
             "change": a.get("change"), "limit": a.get("limit"), "offset": a.get("offset"),
         })
+    elif name == "list_state_laws":
+        data = _remote_get("/v1/state-laws", {
+            "state": a.get("state"), "cas": a.get("cas"), "q": a.get("query"),
+            "effective_before": a.get("effective_before"), "effective_after": a.get("effective_after"),
+            "limit": a.get("limit"), "offset": a.get("offset"),
+        })
+    elif name == "upcoming_catalysts":
+        data = _remote_get("/v1/catalysts", {
+            "jurisdiction": a.get("jurisdiction"), "cas": a.get("cas"),
+            "date_from": a.get("date_from"), "date_to": a.get("date_to"), "limit": a.get("limit"),
+        })
     else:
         raise KeyError(name)
     return data
@@ -174,6 +205,17 @@ def call_tool(name, a):
             since=a.get("since"), dataset=a.get("dataset"), limit=a.get("limit", 50),
             detail=a.get("detail"), cas=a.get("cas"), grn=a.get("grn"),
             entity_type=a.get("entity_type"), change=a.get("change"), offset=a.get("offset", 0),
+        )
+    elif name == "list_state_laws":
+        data = store.state_laws(
+            state=a.get("state"), cas=a.get("cas"), q=a.get("query"),
+            effective_before=a.get("effective_before"), effective_after=a.get("effective_after"),
+            limit=a.get("limit", 100), offset=a.get("offset", 0),
+        )
+    elif name == "upcoming_catalysts":
+        data = store.catalysts(
+            jurisdiction=a.get("jurisdiction"), cas=a.get("cas"),
+            date_from=a.get("date_from"), date_to=a.get("date_to"), limit=a.get("limit", 50),
         )
     else:
         raise KeyError(name)

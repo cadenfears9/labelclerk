@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
-from . import store, keys, mcp, brand, billing, webhooks
+from . import store, keys, mcp, brand, billing, webhooks, alerts
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / "site" / "public"
@@ -26,7 +26,7 @@ def openapi():
     return {"openapi": "3.1.0",
             "info": {"title": brand.NAME + " API: FDA food ingredient & packaging inventories (unofficial)", "version": "0.3.0", "description": store.DISCLAIMER +
                      " Read-only. Send your key as 'Authorization: Bearer <key>' or 'X-API-Key'. Without a key: 30 calls/day per IP. Free key: 1,000 calls/month, 30/minute (get one at /#free-key). "
-                     "Pro: 10,000 calls/month, 120/minute, FDA change webhooks (up to 5). Team: 50,000 calls/month, 300/minute, FDA change webhooks (up to 20), CSV export. Paid plans: labelclerk.com/billing/plans/. At the limit the API returns 429."},
+                     "Pro: 10,000 calls/month, 120/minute, FDA change webhooks (up to 5), daily/weekly email alerts (up to 5). Team: 50,000 calls/month, 300/minute, FDA change webhooks (up to 20), email alerts (up to 20), CSV export. Paid plans: labelclerk.com/billing/plans/. At the limit the API returns 429."},
             "servers": [{"url": "/"}],
             "components": {"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}, "apiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}},
             "security": [{}, {"bearer": []}, {"apiKey": []}],
@@ -78,6 +78,44 @@ def openapi():
                     "post": {"summary": "Send a signed test ping payload to one of your webhooks (Pro & Team plans)", "operationId": "testWebhook",
                         "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
                         "responses": {"200": {"description": "delivered, status_code, error, delivery_id"}, "401": {"description": "Unknown API key"}, "403": {"description": "Paid plan required"}, "404": {"description": "Webhook not found"}}},
+                },
+                "/v1/substances/{id}": {"get": {"summary": "Lookup a substance by Dataset:record_id, CAS number, or record_id, including linked US state food-additive rules", "operationId": "getSubstanceById",
+                    "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "responses": resp("record, state_rules[]")}},
+                "/v1/state-laws": {"get": {"summary": "US state food-additive laws and statutory status records with primary .gov source links and status_as_of date", "operationId": "listStateLaws",
+                    "parameters": [
+                        P("state", "State name or 2-letter code, e.g. CA or California"),
+                        P("jurisdiction", "Alias of state"),
+                        P("cas", "Exact CAS number, e.g. 16423-68-0"),
+                        P("q", "Free text over substance name, bill citation, title or summary"),
+                        P("effective_before", "YYYY[-MM[-DD]]"),
+                        P("effective_after", "YYYY[-MM[-DD]]"),
+                        P("limit", "1-500", "integer"),
+                        P("offset", ">=0", "integer"),
+                    ], "responses": resp("total, status_as_of, disclaimer, results[]")}},
+                "/v1/catalysts": {"get": {"summary": "Upcoming and recent federal FDA and US state food-additive regulatory catalyst dates with primary .gov citations", "operationId": "listCatalysts",
+                    "parameters": [
+                        P("jurisdiction", "Jurisdiction substring, e.g. California or Federal"),
+                        P("cas", "Exact CAS number, e.g. 16423-68-0"),
+                        P("date_from", "YYYY[-MM[-DD]]"),
+                        P("date_to", "YYYY[-MM[-DD]]"),
+                        P("limit", "1-200", "integer"),
+                    ], "responses": resp("total, status_as_of, disclaimer, results[]")}},
+                "/v1/alerts": {
+                    "get": {"summary": "List your daily/weekly email change alert subscriptions and recent delivery logs (Pro & Team plans)", "operationId": "listAlerts",
+                        "responses": {"200": {"description": "alerts[], limit"}, "401": {"description": "Unknown API key"}, "403": {"description": "Paid plan required"}}},
+                    "post": {"summary": "Create a daily or weekly email change alert subscription with optional datasets, cas_numbers, grn_numbers, states, and include_catalysts filters (Pro: up to 5, Team: up to 20)", "operationId": "createAlert",
+                        "responses": {"201": {"description": "alert"}, "400": {"description": "Invalid email, cadence, or filter"}, "401": {"description": "Unknown API key"}, "403": {"description": "Paid plan required or quota reached"}}},
+                },
+                "/v1/alerts/{id}": {
+                    "delete": {"summary": "Delete one of your email alert subscriptions (Pro & Team plans)", "operationId": "deleteAlert",
+                        "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                        "responses": {"200": {"description": "deleted"}, "401": {"description": "Unknown API key"}, "403": {"description": "Paid plan required"}, "404": {"description": "Alert subscription not found"}}},
+                },
+                "/v1/alerts/{id}/test": {
+                    "post": {"summary": "Render a sample cited digest and send via configured transport or dry-run preview (Pro & Team plans)", "operationId": "testAlert",
+                        "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                        "responses": {"200": {"description": "status, transport, item_count, subject, preview_text"}, "401": {"description": "Unknown API key"}, "403": {"description": "Paid plan required"}, "404": {"description": "Alert subscription not found"}}},
                 },
                 "/mcp": {"post": {"summary": "MCP Streamable HTTP endpoint (JSON-RPC 2.0). Each tools/call counts as one call against your key.", "operationId": "mcp", "responses": {"200": {"description": "JSON-RPC response"}}}},
                 "/api/keys/free": {"post": {"summary": "Get a free API key (1,000 calls/month). Body: email, agree=true. One active free key per email; 3 keys per IP per day. The key is shown once.", "operationId": "freeKey",
@@ -318,6 +356,10 @@ class H(BaseHTTPRequestHandler):
             return {"since", "dataset", "limit", "detail", "cas", "grn", "entity_type", "change", "offset"}
         if re.fullmatch(r"/v1/gras/[^/]+", path):
             return {"include_letter_text"}
+        if path == "/v1/state-laws":
+            return {"state", "jurisdiction", "cas", "q", "effective_before", "effective_after", "limit", "offset"}
+        if path == "/v1/catalysts":
+            return {"jurisdiction", "cas", "date_from", "date_to", "limit"}
         return set()
 
     def api(self, path, qs):
@@ -357,6 +399,26 @@ class H(BaseHTTPRequestHandler):
                     return self._send(403, {"error": "FDA change webhooks are available on the Pro ($29/mo) and Team ($79/mo) plans. Upgrade at /billing/plans/.", "plans_url": "/billing/plans/", "meta": store.meta()}, headers=hdr)
                 raw_key = self._key()
                 data = {"webhooks": webhooks.list_webhooks(keys.h(raw_key)), "limit": webhooks.PAID_TIERS[info["tier"]]}
+            elif re.fullmatch(r"/v1/substances/[^/]+", path):
+                sid = path.split("/", 3)[3]
+                from urllib.parse import unquote
+                data = store.substance_by_id(unquote(sid))
+            elif path == "/v1/state-laws":
+                data = store.state_laws(
+                    state=qs.get("state"), jurisdiction=qs.get("jurisdiction"), cas=qs.get("cas"),
+                    q=qs.get("q"), effective_before=qs.get("effective_before"), effective_after=qs.get("effective_after"),
+                    limit=qs.get("limit", 100), offset=qs.get("offset", 0),
+                )
+            elif path == "/v1/catalysts":
+                data = store.catalysts(
+                    jurisdiction=qs.get("jurisdiction"), cas=qs.get("cas"),
+                    date_from=qs.get("date_from"), date_to=qs.get("date_to"), limit=qs.get("limit", 50),
+                )
+            elif path == "/v1/alerts":
+                if info["tier"] not in alerts.PAID_TIERS:
+                    return self._send(403, {"error": "Email change alerts require a Pro ($29/mo) or Team ($79/mo) plan. Upgrade at /billing/plans/.", "plans_url": "/billing/plans/", "meta": store.meta()}, headers=hdr)
+                raw_key = self._key()
+                data = {"alerts": alerts.list_alerts(keys.h(raw_key)), "limit": alerts.PAID_TIERS[info["tier"]]}
             elif re.fullmatch(r"/v1/export/[^/]+\.csv", path):
                 if info["tier"] != "bulk":
                     return self._send(403, {"error": "Bulk CSV export is part of the Team plan ($79/mo; see labelclerk.com/billing/plans/).", "meta": store.meta()}, headers=hdr)
@@ -396,6 +458,8 @@ class H(BaseHTTPRequestHandler):
             return self.mcp_post()
         if path == "/v1/webhooks" or re.fullmatch(r"/v1/webhooks/\d+/test", path):
             return self.webhooks_post(path)
+        if path == "/v1/alerts" or re.fullmatch(r"/v1/alerts/\d+/test", path):
+            return self.alerts_post(path)
         if path == "/api/keys/free":
             return self.free_key_post()
         if path.startswith(("/api/stripe/", "/api/billing/")):
@@ -536,10 +600,70 @@ class H(BaseHTTPRequestHandler):
         hdr["Cache-Control"] = "no-store"
         return self._send(201, {"webhook": wh, "note": "Save this signing secret now; it is shown only once.", "meta": store.meta()}, headers=hdr)
 
+    def alerts_post(self, path):
+        lim = self._limit()
+        if not lim:
+            return
+        info, hdr = lim
+        if info["tier"] not in alerts.PAID_TIERS:
+            return self._send(403, {"error": "Email change alerts require a Pro ($29/mo) or Team ($79/mo) plan. Upgrade at /billing/plans/.", "plans_url": "/billing/plans/", "meta": store.meta()}, headers=hdr)
+        key_hash = keys.h(self._key())
+        m_test = re.fullmatch(r"/v1/alerts/(\d+)/test", path)
+        if m_test:
+            alert_id = int(m_test.group(1))
+            res = alerts.send_test_alert(key_hash, alert_id)
+            if res is None:
+                return self._send(404, {"error": "Alert subscription not found.", "meta": store.meta()}, headers=hdr)
+            res["meta"] = store.meta()
+            return self._send(200, res, headers=hdr)
+        try:
+            raw = self._body(50000)
+            d = json.loads(raw or b"{}")
+            if not isinstance(d, dict):
+                raise ValueError("JSON body must be an object.")
+        except ValueError as e:
+            return self._send(400, {"error": "Invalid JSON body: %s" % e, "meta": store.meta()}, headers=hdr)
+        allowed_fields = {"email", "cadence", "datasets", "cas_numbers", "grn_numbers", "states", "include_catalysts"}
+        unknown = sorted(set(d) - allowed_fields)
+        if unknown:
+            return self._send(400, {"error": "Unknown field(s): %s. Valid fields: %s." % (", ".join(unknown), ", ".join(sorted(allowed_fields))), "meta": store.meta()}, headers=hdr)
+        if not d.get("email"):
+            return self._send(400, {"error": "Field 'email' is required.", "meta": store.meta()}, headers=hdr)
+        try:
+            sub = alerts.create_alert(
+                key_hash,
+                info["tier"],
+                d.get("email"),
+                cadence=d.get("cadence", "weekly"),
+                datasets=d.get("datasets"),
+                cas_numbers=d.get("cas_numbers"),
+                grn_numbers=d.get("grn_numbers"),
+                states=d.get("states"),
+                include_catalysts=d.get("include_catalysts", True),
+            )
+        except PermissionError as e:
+            return self._send(403, {"error": str(e), "plans_url": "/billing/plans/", "meta": store.meta()}, headers=hdr)
+        except ValueError as e:
+            return self._send(400, {"error": str(e), "meta": store.meta()}, headers=hdr)
+        return self._send(201, {"alert": sub, "meta": store.meta()}, headers=hdr)
+
     def do_DELETE(self):
         path = urlparse(self.path).path
         if path == "/mcp":
             return self._send(405, {"error": "Sessions are stateless here."}, headers={"Allow": "POST"})
+        m_al = re.fullmatch(r"/v1/alerts/(\d+)", path)
+        if m_al:
+            lim = self._limit()
+            if not lim:
+                return
+            info, hdr = lim
+            if info["tier"] not in alerts.PAID_TIERS:
+                return self._send(403, {"error": "Email change alerts require a Pro ($29/mo) or Team ($79/mo) plan. Upgrade at /billing/plans/.", "plans_url": "/billing/plans/", "meta": store.meta()}, headers=hdr)
+            alert_id = int(m_al.group(1))
+            ok = alerts.delete_alert(keys.h(self._key()), alert_id)
+            if not ok:
+                return self._send(404, {"error": "Alert subscription not found.", "meta": store.meta()}, headers=hdr)
+            return self._send(200, {"deleted": True, "id": alert_id, "meta": store.meta()}, headers=hdr)
         m = re.fullmatch(r"/v1/webhooks/(\d+)", path)
         if m:
             lim = self._limit()
