@@ -45,7 +45,8 @@ def tools():
              "date_field": {"type": "string", "enum": ["decision", "received"], "default": "decision"},
              "sort": {"type": "string", "enum": ["relevance", "date_desc", "date_asc", "name"], "default": "relevance"},
              "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
-             "offset": {"type": "integer", "minimum": 0, "default": 0}}, "additionalProperties": False},
+             "offset": {"type": "integer", "minimum": 0, "default": 0},
+             "include_ndi": {"type": "boolean", "default": False, "description": "Also return a separate ndi_notifications block of matches from FDA's NDIN list (dietary supplements only). Off by default, so food searches stay food-only."}}, "additionalProperties": False},
          "annotations": RO},
         {"name": "get_record", "title": "Get one inventory record",
          "description": "Full detail of one record: unified fields, every original column FDA publishes for it, linked documents (letters, notices, decisions) and, for GRAS notices, extracted letter fields. "
@@ -64,20 +65,44 @@ def tools():
              "max_chars": {"type": "integer", "minimum": 500, "maximum": 100000, "default": 20000}}, "required": ["grn"], "additionalProperties": False},
          "annotations": RO},
         {"name": "list_datasets", "title": "List datasets",
-         "description": "The 18 FDA inventories covered, with record counts, FDA's 'page last updated' date, when this copy was fetched, and the FDA source URL. Call this to learn valid dataset names.",
+         "description": "The 18 FDA inventories covered, with record counts, FDA's 'page last updated' date, when this copy was fetched, and the FDA source URL. Call this to learn valid dataset names. Also lists related_datasets, such as FDA's NDIN list (dietary supplements), when loaded.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "annotations": RO},
         {"name": "recent_changes", "title": "Recent changes",
-         "description": "Records and FDA GRAS response letters added, changed or removed between data refreshes, plus the 10 most recent GRAS decisions by FDA closure date. Pass detail='fields' for field-level diffs (field, old_val, new_val, source_url, as_of_date) from the append-only change ledger.",
+         "description": "Records and FDA GRAS response letters added, changed or removed between data refreshes, plus the 10 most recent GRAS decisions by FDA closure date. Pass detail='fields' for field-level diffs (field, old_val, new_val, source_url, as_of_date) from the append-only change ledger. Includes changes to FDA's NDIN list (dataset NDINotifications, entity_type ndi_notification) when a refresh of that list differs from the previous copy.",
          "inputSchema": {"type": "object", "properties": {
              "since": {"type": "string", "description": "ISO date/time (UTC), e.g. 2026-12-01"},
              "dataset": {"type": "string", "enum": ds},
              "detail": {"type": "string", "enum": ["summary", "fields"], "description": "Pass 'fields' for field-level diffs from change_events."},
              "cas": {"type": "string", "description": "Exact CAS Registry Number, e.g. 57-50-1."},
              "grn": {"type": "string", "description": "GRAS notice number, e.g. 1232 or 'GRN 001232'."},
-             "entity_type": {"type": "string", "enum": ["substance", "letter", "document", "dataset", "state_law"]},
+             "entity_type": {"type": "string", "enum": ["substance", "letter", "document", "dataset", "state_law", "ndi_notification"]},
              "change": {"type": "string", "enum": ["added", "changed", "removed"]},
              "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
              "offset": {"type": "integer", "minimum": 0, "default": 0}}, "additionalProperties": False},
+         "annotations": RO},
+        {"name": "search_ndi_notifications", "title": "Search FDA NDI notifications",
+         "description": "Search FDA's public list of New Dietary Ingredient Notifications (NDINs), 1995 to present. Dietary supplements only: these are not conventional food records and not GRAS notices, and they are kept separate from search_substances. "
+                        "Returns NDIN number, ingredient name, firm, submission date, FDA response date and FDA's own regulations.gov link, with FDA's 'content current as of' date and caveats. "
+                        "FDA's list does not show FDA's response outcome, and an FDA acknowledgment is not a safety finding. Recent notifications may be missing because of FDA's 90-day confidentiality period and batched posting, so absence does not mean no notification was filed. "
+                        "Example: query 'nicotinamide mononucleotide', or ndin 1444.",
+         "inputSchema": {"type": "object", "properties": {
+             "query": {"type": "string", "description": "Free text over ingredient name, firm or report number; or an NDIN number such as 1444 or 'NDIN 1444'."},
+             "ingredient": {"type": "string", "description": "Ingredient name substring."},
+             "firm": {"type": "string", "description": "Firm (submitter) substring."},
+             "ndin": {"type": "string", "description": "NDIN number, e.g. 1444."},
+             "submitted_from": {"type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD (inclusive)."},
+             "submitted_to": {"type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD (inclusive)."},
+             "response_from": {"type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD (inclusive)."},
+             "response_to": {"type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD (inclusive)."},
+             "sort": {"type": "string", "enum": ["ndin_asc", "ndin_desc", "response_desc", "response_asc", "submission_desc", "submission_asc", "name"], "default": "ndin_asc"},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+             "offset": {"type": "integer", "minimum": 0, "default": 0}}, "additionalProperties": False},
+         "annotations": RO},
+        {"name": "get_ndi_notification", "title": "Get one FDA NDI notification",
+         "description": "One notification from FDA's NDIN list by number, with FDA's own regulations.gov link (stored verbatim; for NDIN 1-537 it can use an older report number), data-quality notes, FDA's 'content current as of' date and caveats. "
+                        "Dietary supplements only. FDA's list does not show FDA's response outcome; an FDA acknowledgment is not a safety finding. Cite results as: FDA's NDIN list (content current as of <date>) shows NDIN <n> ...",
+         "inputSchema": {"type": "object", "properties": {
+             "ndin": {"type": "string", "description": "NDIN number, e.g. 1444 or 'NDIN 1444'."}}, "required": ["ndin"], "additionalProperties": False},
          "annotations": RO},
         {"name": "list_state_laws", "title": "List US state food-additive laws",
          "description": "Enacted US state food-additive statutes and effective dates linked by CAS number to FDA substance records, with explicit status_as_of date and primary .gov legislative source URLs.",
@@ -133,7 +158,8 @@ def call_tool_remote(name, a):
         data = _remote_get("/v1/substances", {"q": a.get("query"), "name": a.get("name"), "cas": a.get("cas"), "grn": a.get("grn"),
                                              "dataset": a.get("dataset"), "notifier": a.get("notifier"), "status": a.get("status"),
                                              "date_from": a.get("date_from"), "date_to": a.get("date_to"), "date_field": a.get("date_field"),
-                                             "sort": a.get("sort"), "limit": a.get("limit"), "offset": a.get("offset")})
+                                             "sort": a.get("sort"), "limit": a.get("limit"), "offset": a.get("offset"),
+                                             "include_ndi": a.get("include_ndi")})
     elif name == "get_record":
         data = _remote_get("/v1/records/%s/%s" % (q(str(a.get("dataset", "")), safe=""), q(str(a.get("record_id", "")), safe="")))
         if not a.get("include_original_fields", True):
@@ -149,6 +175,15 @@ def call_tool_remote(name, a):
                 txt = lt.get("text") or ""
                 if len(txt) > mc:
                     lt["text"] = txt[:mc]; lt["text_truncated"] = True
+    elif name == "search_ndi_notifications":
+        data = _remote_get("/v1/ndi", {
+            "q": a.get("query"), "ingredient": a.get("ingredient"), "firm": a.get("firm"), "ndin": a.get("ndin"),
+            "submitted_from": a.get("submitted_from"), "submitted_to": a.get("submitted_to"),
+            "response_from": a.get("response_from"), "response_to": a.get("response_to"),
+            "sort": a.get("sort"), "limit": a.get("limit"), "offset": a.get("offset"),
+        })
+    elif name == "get_ndi_notification":
+        data = _remote_get("/v1/ndi/%s" % q(str(a.get("ndin", "")), safe=""))
     elif name == "list_datasets":
         data = _remote_get("/v1/datasets")
     elif name == "recent_changes":
@@ -179,7 +214,7 @@ def call_tool(name, a):
         raise ValueError("arguments must be a JSON object")
     schema = next((t["inputSchema"] for t in tools() if t["name"] == name), None)
     if schema is not None:
-        if name == "search_substances" and "q" in a and "query" not in a:   # common slip: accept q as an alias of query
+        if name in ("search_substances", "search_ndi_notifications") and "q" in a and "query" not in a:   # common slip: accept q as an alias of query
             a = dict(a); a["query"] = a.pop("q")
         unknown = sorted(set(a) - set(schema["properties"]))
         if unknown:   # never ignore a filter we don't understand: that would return unfiltered records
@@ -190,6 +225,21 @@ def call_tool(name, a):
         data = store.search(q=a.get("query"), name=a.get("name"), cas=a.get("cas"), grn=a.get("grn"), dataset=a.get("dataset"),
                             notifier=a.get("notifier"), status=a.get("status"), date_from=a.get("date_from"), date_to=a.get("date_to"),
                             date_field=a.get("date_field", "decision"), sort=a.get("sort", "relevance"), limit=a.get("limit", 20), offset=a.get("offset", 0))
+        if a.get("include_ndi") in (True, "true", "1", 1):
+            data = dict(data)
+            data["ndi_notifications"] = store.ndi_for_query(q=a.get("query"), name=a.get("name"))
+    elif name == "search_ndi_notifications":
+        data = store.ndi_search(
+            q=a.get("query"), ingredient=a.get("ingredient"), firm=a.get("firm"), ndin=a.get("ndin"),
+            submitted_from=a.get("submitted_from"), submitted_to=a.get("submitted_to"),
+            response_from=a.get("response_from"), response_to=a.get("response_to"),
+            sort=a.get("sort", "ndin_asc"), limit=a.get("limit", 50), offset=a.get("offset", 0),
+        )
+    elif name == "get_ndi_notification":
+        data = store.ndi_get(a.get("ndin"))
+        if data is None:
+            raise LookupError("NDIN %s is not on FDA's NDIN list (content current as of %s). Some NDIN numbers are not listed, and recent notifications may not yet be posted."
+                              % (a.get("ndin"), store.ndi_source_block().get("content_current_as_of_display") or "unknown date"))
     elif name == "get_record":
         data = store.record(a.get("dataset", ""), str(a.get("record_id", "")), include_raw=a.get("include_original_fields", True))
         if data is None:
@@ -200,6 +250,9 @@ def call_tool(name, a):
             raise LookupError("No GRAS notice %s in FDA's inventory." % a.get("grn"))
     elif name == "list_datasets":
         data = {"datasets": store.datasets()}
+        ndi_entry = store.ndi_dataset_entry()
+        if ndi_entry:
+            data["related_datasets"] = [ndi_entry]
     elif name == "recent_changes":
         data = store.recent_changes(
             since=a.get("since"), dataset=a.get("dataset"), limit=a.get("limit", 50),

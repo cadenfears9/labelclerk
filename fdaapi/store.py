@@ -194,7 +194,7 @@ def gras_notice(grn, include_letter_text=False, max_chars=20000):
     return rec
 
 
-VALID_ENTITY_TYPES = ("substance", "letter", "document", "dataset", "state_law")
+VALID_ENTITY_TYPES = ("substance", "letter", "document", "dataset", "state_law", "ndi_notification")
 VALID_CHANGES = ("added", "changed", "removed")
 
 
@@ -241,6 +241,8 @@ def recent_changes(since=None, dataset=None, limit=50, detail=None, cas=None, gr
         raise ValueError("change must be one of: %s" % ", ".join(VALID_CHANGES))
     if dataset:
         known = set(dataset_names())
+        if ndi_available():
+            known.add(NDI_DATASET)
         if dataset not in known:
             raise ValueError("unknown dataset: %s. Use list_datasets / GET /v1/datasets for valid names." % dataset)
     grn_norm = None
@@ -302,7 +304,21 @@ def recent_changes(since=None, dataset=None, limit=50, detail=None, cas=None, gr
     if dataset:
         where.append("dataset = ?"); args.append(dataset)
     w = (" WHERE " + " AND ".join(where)) if where else ""
-    ch = _rows("SELECT run_at, dataset, record_id, change FROM change_log%s ORDER BY run_at DESC, dataset, record_id LIMIT ? OFFSET ?" % w, args + [limit, offset])
+    ndi_events = []
+    if ndi_available() and has_table("change_events"):
+        nw, na = ["dataset = ?"], [NDI_DATASET]
+        if since:
+            nw.append("detected_at >= ?"); na.append(since)
+        ndi_events = _rows("SELECT detected_at AS run_at, dataset, entity_id AS record_id, change FROM change_events WHERE "
+                           + " AND ".join(nw) + " ORDER BY detected_at DESC, event_id DESC", na)
+    if ndi_events and dataset != NDI_DATASET:
+        base = _rows("SELECT run_at, dataset, record_id, change FROM change_log%s ORDER BY run_at DESC, dataset, record_id" % w, args)
+        merged = sorted(base + ndi_events, key=lambda r: r["run_at"] or "", reverse=True)
+        ch = merged[int(offset or 0):int(offset or 0) + limit]
+    elif ndi_events:
+        ch = ndi_events[int(offset or 0):int(offset or 0) + limit]
+    else:
+        ch = _rows("SELECT run_at, dataset, record_id, change FROM change_log%s ORDER BY run_at DESC, dataset, record_id LIMIT ? OFFSET ?" % w, args + [limit, offset])
     note = None if ch else "No changes recorded yet: change_log fills when a refresh build differs from the previous build."
     return {"changes": ch, "note": note, "latest_gras_decisions": latest}
 
@@ -465,3 +481,231 @@ def substance_by_id(substance_id):
     if rec:
         rec["id"] = "%s:%s" % (r0["dataset"], r0["record_id"])
     return rec
+
+
+# ---------------------------------------------------------------- NDI notifications (dietary supplements; separate dataset)
+NDI_DATASET = "NDINotifications"
+NDI_LANDING_URL = ("https://www.fda.gov/food/new-dietary-ingredient-ndi-notification-process/"
+                   "submitted-75-day-premarket-notifications-new-dietary-ingredients")
+NDI_BACKGROUND_URL = ("https://www.fda.gov/food/new-dietary-ingredient-ndi-notification-process/"
+                      "new-dietary-ingredients-dietary-supplements-background-industry")
+NDI_COLS = ["ndin", "report_no_regulations_gov", "ingredient_name", "firm", "date_submission", "date_submission_raw",
+            "date_fda_response", "date_fda_response_raw", "regulations_gov_url", "link_status", "data_quality_flags",
+            "name_match_substance_ids"]
+NDI_SORTS = ("ndin_asc", "ndin_desc", "response_desc", "response_asc", "submission_desc", "submission_asc", "name")
+
+
+def ndi_available():
+    return has_table("ndi_notifications")
+
+
+def ndi_meta():
+    if not has_table("ndi_meta"):
+        return {}
+    return {r["key"]: r["value"] for r in _rows("SELECT key, value FROM ndi_meta")}
+
+
+def _us_date(iso):
+    if not iso or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso):
+        return iso
+    return "%s/%s/%s" % (iso[5:7], iso[8:10], iso[0:4])
+
+
+def ndi_caveats(as_of_display=None):
+    d = as_of_display or "the date shown"
+    return [
+        "Scope: dietary supplements only. These are FDA's 75-day premarket notifications for new dietary ingredients, "
+        "not conventional food records and not GRAS notices.",
+        "FDA's list does not show FDA's response outcome. It shows that a notification exists, with its submission and "
+        "FDA response dates. FDA's response letters are linked from regulations.gov.",
+        "An FDA acknowledgment of an NDI notification does not constitute a finding by FDA that the new dietary ingredient "
+        "is safe or is not adulterated. A listing is not an FDA safety finding.",
+        "FDA states it will not disclose the existence of, or the information in, an NDI notification for 90 days after the "
+        "filing date, and FDA posts list updates in batches. Recent notifications may be missing, so absence from the list "
+        "does not mean no notification was filed.",
+        "FDA lists publicly displayable notifications that it has reviewed to date. Some NDIN numbers are not listed, and some "
+        "notification materials are copyrighted and available only by FOIA request or in the Dockets Public Reading Room.",
+        "Dietary ingredients marketed in dietary supplements in the United States before October 15, 1994 are not new dietary "
+        "ingredients and are not listed. FDA states there is no authoritative list of such ingredients.",
+        "Any entries without an active link are, per FDA's note, in the process of being posted on Regulations.gov.",
+        "Source: FDA's NDIN list, content current as of %s. Label Clerk is unofficial and not affiliated with FDA." % d,
+    ]
+
+
+def ndi_source_block():
+    m = ndi_meta()
+    disp = m.get("content_current_as_of_display") or _us_date(m.get("content_current_as_of"))
+    return {
+        "dataset": NDI_DATASET,
+        "title": m.get("title") or "FDA New Dietary Ingredient Notifications (NDINs), 1995 to present",
+        "scope": "dietary supplements",
+        "content_current_as_of": m.get("content_current_as_of") or None,
+        "content_current_as_of_display": disp or None,
+        "source_url": m.get("source_url") or NDI_LANDING_URL,
+        "source_file_url": m.get("source_file_url") or None,
+        "source_pdf_url": m.get("source_pdf_url") or None,
+        "fetched_at": m.get("fetched_at") or None,
+        "rows_loaded": int(m["rows_loaded"]) if m.get("rows_loaded") else None,
+        "citation": "FDA's NDIN list (content current as of %s)" % (disp or "unknown date"),
+        "caveats": ndi_caveats(disp),
+        "fda_background_url": NDI_BACKGROUND_URL,
+    }
+
+
+def _ndi_row(r):
+    d = dict(r)
+    flags = json.loads(d.pop("data_quality_flags") or "[]")
+    matches = json.loads(d.pop("name_match_substance_ids") or "[]")
+    d["data_quality_flags"] = flags
+    notes = []
+    for f, raw_key, label in (("malformed_submission_date", "date_submission_raw", "submission"),
+                              ("malformed_response_date", "date_fda_response_raw", "FDA response")):
+        if f in flags:
+            notes.append("FDA's spreadsheet shows the %s date as '%s', which is not a valid date; the raw text is kept and the "
+                         "normalized date is left empty." % (label, d.get(raw_key)))
+    if "repaired_from_pdf" in flags:
+        notes.append("FDA's spreadsheet stores broken external formula references for this row; the values shown were recovered "
+                     "from FDA's PDF version of the same list.")
+    if "repaired_from_xlsx_cached_value" in flags:
+        notes.append("FDA's spreadsheet stores broken external formula references for this row; the values shown are the cached "
+                     "results stored in the spreadsheet.")
+    if d.get("link_status") == "no_link":
+        notes.append("FDA's list has no active regulations.gov link for this entry; FDA notes such entries are in the process of "
+                     "being posted on Regulations.gov.")
+    d["data_quality_notes"] = notes
+    d["name_matches"] = {
+        "match_type": "exact_name_match",
+        "substance_ids": matches,
+        "note": "Exact normalized name match only. A name match does not mean the substances are the same, and food-use "
+                "(GRAS or food additive) and dietary-supplement (NDI) tracks are legally different.",
+    } if matches else None
+    d["id"] = "NDINotifications:%s" % d["ndin"]
+    return d
+
+
+def _ndi_date_bound(v, name, end=False):
+    v = (v or "").strip()
+    if not re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", v):
+        raise ValueError("%s must be YYYY, YYYY-MM or YYYY-MM-DD" % name)
+    return v + "\uffff" if (end and len(v) < 10) else v
+
+
+def ndi_search(q=None, ingredient=None, name=None, firm=None, ndin=None, submitted_from=None, submitted_to=None,
+               response_from=None, response_to=None, sort="ndin_asc", limit=50, offset=0):
+    try:
+        limit = max(1, min(int(limit if limit not in (None, "") else 50), 500))
+    except (TypeError, ValueError):
+        raise ValueError("limit must be an integer between 1 and 500")
+    try:
+        offset = int(offset if offset not in (None, "") else 0)
+    except (TypeError, ValueError):
+        raise ValueError("offset must be a non-negative integer")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    src = ndi_source_block()
+    if not ndi_available():
+        return dict(src, total=0, limit=limit, offset=offset, results=[], note="NDI notifications are not loaded.")
+    where, args = [], []
+    if q:
+        qs = q.strip()
+        m = re.fullmatch(r"(?:ndin|ndi)?\s*#?\s*(\d+)", qs, re.I)
+        like = "%" + qs + "%"
+        if m:
+            where.append("(ndin = ? OR ingredient_name LIKE ? OR firm LIKE ? OR report_no_regulations_gov LIKE ?)")
+            args += [int(m.group(1)), like, like, like]
+        else:
+            where.append("(ingredient_name LIKE ? OR firm LIKE ? OR report_no_regulations_gov LIKE ?)")
+            args += [like, like, like]
+    ing = ingredient or name
+    if ing:
+        where.append("ingredient_name LIKE ?"); args.append("%" + ing.strip() + "%")
+    if firm:
+        where.append("firm LIKE ?"); args.append("%" + firm.strip() + "%")
+    if ndin not in (None, ""):
+        m = re.search(r"(\d+)", str(ndin))
+        if not m:
+            raise ValueError("ndin must be a number, e.g. 1444 or 'NDIN 1444'")
+        where.append("ndin = ?"); args.append(int(m.group(1)))
+    for v, col, op, nm in ((submitted_from, "date_submission", ">=", "submitted_from"),
+                           (submitted_to, "date_submission", "<=", "submitted_to"),
+                           (response_from, "date_fda_response", ">=", "response_from"),
+                           (response_to, "date_fda_response", "<=", "response_to")):
+        if v:
+            where.append("%s IS NOT NULL AND %s %s ?" % (col, col, op))
+            args.append(_ndi_date_bound(v, nm, end=(op == "<=")))
+    order = {"ndin_asc": "ndin ASC", "ndin_desc": "ndin DESC",
+             "response_desc": "date_fda_response IS NULL, date_fda_response DESC, ndin DESC",
+             "response_asc": "date_fda_response IS NULL, date_fda_response ASC, ndin ASC",
+             "submission_desc": "date_submission IS NULL, date_submission DESC, ndin DESC",
+             "submission_asc": "date_submission IS NULL, date_submission ASC, ndin ASC",
+             "name": "ingredient_name COLLATE NOCASE, ndin"}.get(sort or "ndin_asc")
+    if order is None:
+        raise ValueError("sort must be one of: %s" % ", ".join(NDI_SORTS))
+    w = (" WHERE " + " AND ".join(where)) if where else ""
+    total = conn().execute("SELECT COUNT(*) FROM ndi_notifications" + w, args).fetchone()[0]
+    rows = _rows("SELECT %s FROM ndi_notifications%s ORDER BY %s LIMIT ? OFFSET ?" % (",".join(NDI_COLS), w, order),
+                 args + [limit, offset])
+    return dict(src, total=total, limit=limit, offset=offset, results=[_ndi_row(r) for r in rows])
+
+
+def ndi_get(ndin):
+    m = re.fullmatch(r"\s*(?:ndin|ndi)?\s*#?\s*(\d+)\s*", str(ndin or ""), re.I)
+    if not m:
+        raise ValueError("ndin must be a number, e.g. 1444 or 'NDIN 1444'")
+    n = int(m.group(1))
+    if not ndi_available():
+        return None
+    rows = _rows("SELECT %s FROM ndi_notifications WHERE ndin = ?" % ",".join(NDI_COLS), (n,))
+    if not rows:
+        return None
+    return dict(ndi_source_block(), result=_ndi_row(rows[0]))
+
+
+def ndi_for_query(q=None, name=None, limit=20):
+    """Optional NDI block for /v1/substances?include_ndi=1. Separate from food results."""
+    term = (name or q or "").strip()
+    block = ndi_source_block()
+    block["note"] = ("Separate dietary-supplement dataset. These rows are not part of the food inventory results above.")
+    if not term or not ndi_available():
+        block.update(total=0, results=[])
+        return block
+    res = ndi_search(q=term, limit=limit)
+    block.update(total=res["total"], results=res["results"])
+    return block
+
+
+def ndi_dataset_entry():
+    if not ndi_available():
+        return None
+    m = ndi_meta()
+    src = ndi_source_block()
+    return {
+        "dataset": NDI_DATASET,
+        "title": src["title"],
+        "scope": "dietary supplements",
+        "records": conn().execute("SELECT COUNT(*) FROM ndi_notifications").fetchone()[0],
+        "fda_page_last_updated": m.get("content_current_as_of") or None,
+        "content_current_as_of": m.get("content_current_as_of") or None,
+        "content_current_as_of_display": src["content_current_as_of_display"],
+        "fetched_at": m.get("fetched_at") or None,
+        "source_url": src["source_url"],
+        "source_file_url": src["source_file_url"],
+        "format": "xlsx",
+        "endpoints": ["/v1/ndi", "/v1/ndi/{ndin}"],
+        "page": "/ndi/",
+        "note": "Separate dietary-supplement dataset, not one of the 18 food and food-contact inventories and not included in "
+                "default /v1/substances searches.",
+    }
+
+
+def ndi_export_rows():
+    if not ndi_available():
+        return []
+    out = []
+    for r in _rows("SELECT %s FROM ndi_notifications ORDER BY ndin" % ",".join(NDI_COLS)):
+        d = dict(r)
+        d["data_quality_flags"] = ";".join(json.loads(d["data_quality_flags"] or "[]"))
+        d["name_match_substance_ids"] = ";".join(json.loads(d["name_match_substance_ids"] or "[]"))
+        out.append(d)
+    return out
+

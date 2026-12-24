@@ -313,6 +313,13 @@ def build(log=print, run_id=None):
         db.execute("INSERT INTO build_info VALUES (?,?)", (k, v))
     db.commit()
     db.close()
+    try:  # keep the separate NDI notifications tables across full 18-inventory rebuilds
+        from . import ndi
+        n_ndi = ndi.carry_forward(C.DB_PATH, tmp)
+        if n_ndi:
+            log("ndi: carried forward %d NDI notifications" % n_ndi)
+    except Exception as e:
+        log("ndi carry-forward warning: %r" % e)
     tmp.replace(C.DB_PATH)
     from . import state_laws
     state_laws.load_into_db(db_path=C.DB_PATH, log=log)

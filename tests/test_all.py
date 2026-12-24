@@ -136,7 +136,7 @@ class T(unittest.TestCase):
         j = json.loads(b); self.assertEqual(j["result"]["protocolVersion"], "2025-06-18"); self.assertIn("Mcp-Session-Id", h)
         self.assertEqual(post("/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"})[0], 202)
         names = {t["name"] for t in json.loads(post("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[2])["result"]["tools"]}
-        self.assertEqual(names, {"search_substances", "get_record", "get_gras_notice", "list_datasets", "recent_changes", "list_state_laws", "upcoming_catalysts"})
+        self.assertEqual(names, {"search_substances", "get_record", "get_gras_notice", "list_datasets", "recent_changes", "list_state_laws", "upcoming_catalysts", "search_ndi_notifications", "get_ndi_notification"})
         r = json.loads(post("/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_gras_notice", "arguments": {"grn": "1232"}}}, self.k())[2])
         self.assertFalse(r["result"]["isError"]); self.assertEqual(r["result"]["structuredContent"]["grn"], "GRN 001232")
         r = json.loads(post("/mcp", {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "get_record", "arguments": {"dataset": "TOR", "record_id": "nope"}}}, self.k())[2])
@@ -165,7 +165,7 @@ class TestStdioWithoutLocalDb(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             lines = [json.loads(l) for l in p.stdout.splitlines()]
             self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "label-clerk")
-            self.assertEqual(len(lines[1]["result"]["tools"]), 7)
+            self.assertEqual(len(lines[1]["result"]["tools"]), 9)
 
 if __name__ == "__main__":
     unittest.main()

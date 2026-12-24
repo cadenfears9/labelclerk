@@ -35,7 +35,8 @@ def openapi():
                     P("q", "Free text: name, synonym, notifier, exact CAS or record id"), P("name", "Name or synonym substring"), P("cas", "Exact CAS number"),
                     P("grn", "GRAS notice number"), P("dataset", "Dataset name(s), comma-separated"), P("notifier", "Notifier substring"),
                     P("status", "FDA status/response substring"), P("date_from", "YYYY[-MM[-DD]]"), P("date_to", "YYYY[-MM[-DD]]"),
-                    P("date_field", "decision|received"), P("sort", "relevance|date_desc|date_asc|name"), P("limit", "1-100", "integer"), P("offset", ">=0", "integer")],
+                    P("date_field", "decision|received"), P("sort", "relevance|date_desc|date_asc|name"), P("limit", "1-100", "integer"), P("offset", ">=0", "integer"),
+                    P("include_ndi", "1 or true to add a separate ndi_notifications block of FDA NDIN list matches (dietary supplements only; off by default)")],
                     "responses": resp("total, results[]")}},
                 "/v1/records/{dataset}/{record_id}": {"get": {"summary": "One record with original FDA fields, documents and letters", "operationId": "getRecord",
                     "parameters": [{"name": "dataset", "in": "path", "required": True, "schema": {"type": "string"}}, {"name": "record_id", "in": "path", "required": True, "schema": {"type": "string"}}],
@@ -48,7 +49,20 @@ def openapi():
                     "responses": resp("GRAS notice")}},
                 "/v1/gras/{grn}/letters": {"get": {"summary": "FDA response letters for a GRAS notice, with text", "operationId": "getGrasLetters",
                     "parameters": [{"name": "grn", "in": "path", "required": True, "schema": {"type": "string"}}], "responses": resp("letters[]")}},
-                "/v1/datasets": {"get": {"summary": "The 18 inventories with 'as of' dates", "operationId": "listDatasets", "responses": resp("datasets[]")}},
+                "/v1/datasets": {"get": {"summary": "The 18 inventories with 'as of' dates, plus related_datasets[] (FDA NDIN list, dietary supplements) when loaded", "operationId": "listDatasets", "responses": resp("datasets[], related_datasets[]")}},
+                "/v1/ndi": {"get": {"summary": "Search FDA's New Dietary Ingredient Notification (NDIN) list (dietary supplements only), with FDA's regulations.gov links and dated caveats", "operationId": "searchNdiNotifications",
+                    "parameters": [
+                        P("q", "Free text over ingredient name, firm or report number; or an NDIN number such as 1444 or 'NDIN 1444'"),
+                        P("ingredient", "Ingredient name substring"), P("name", "Alias of ingredient"),
+                        P("firm", "Firm (submitter) substring"), P("ndin", "NDIN number"),
+                        P("submitted_from", "YYYY[-MM[-DD]]"), P("submitted_to", "YYYY[-MM[-DD]]"),
+                        P("response_from", "YYYY[-MM[-DD]]"), P("response_to", "YYYY[-MM[-DD]]"),
+                        P("sort", "ndin_asc (default)|ndin_desc|response_desc|response_asc|submission_desc|submission_asc|name"),
+                        P("limit", "1-500", "integer"), P("offset", ">=0", "integer")],
+                    "responses": resp("total, content_current_as_of, caveats[], results[]")}},
+                "/v1/ndi/{ndin}": {"get": {"summary": "One NDIN from FDA's NDIN list, with FDA's own regulations.gov link, data-quality notes and dated caveats", "operationId": "getNdiNotification",
+                    "parameters": [{"name": "ndin", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "responses": dict(resp("result"), **{"404": {"description": "NDIN not on FDA's list"}})}},
                 "/v1/changes": {"get": {"summary": "Recent changes between refreshes (pass detail=fields for field-level diffs with source links)", "operationId": "recentChanges",
                     "parameters": [
                         P("since", "ISO date or timestamp (UTC)"),
@@ -56,12 +70,12 @@ def openapi():
                         P("detail", "summary (default) or fields (append-only change_events ledger with field, old_val, new_val, source_url, as_of_date)"),
                         P("cas", "Exact CAS number"),
                         P("grn", "GRAS notice number"),
-                        P("entity_type", "substance|letter|document|dataset|state_law"),
+                        P("entity_type", "substance|letter|document|dataset|state_law|ndi_notification"),
                         P("change", "added|changed|removed"),
                         P("limit", "1-500", "integer"),
                         P("offset", ">=0", "integer"),
                     ], "responses": resp("changes[], latest_gras_decisions[]")}},
-                "/v1/export/{dataset}.csv": {"get": {"summary": "Bulk CSV export (Team plan only)", "operationId": "exportDataset",
+                "/v1/export/{dataset}.csv": {"get": {"summary": "Bulk CSV export (Team plan only); use NDINotifications for the FDA NDIN list", "operationId": "exportDataset",
                     "parameters": [{"name": "dataset", "in": "path", "required": True, "schema": {"type": "string"}}], "responses": {"200": {"description": "CSV"}, "403": {"description": "Tier does not include export"}}}},
                 "/v1/webhooks": {
                     "get": {"summary": "List your FDA change webhooks (Pro & Team plans)", "operationId": "listWebhooks",
@@ -379,11 +393,13 @@ class H(BaseHTTPRequestHandler):
     @staticmethod
     def _allowed_params(path):
         if path == "/v1/substances":
-            return {"q", "name", "cas", "grn", "dataset", "notifier", "status", "date_from", "date_to", "date_field", "sort", "limit", "offset"}
+            return {"q", "name", "cas", "grn", "dataset", "notifier", "status", "date_from", "date_to", "date_field", "sort", "limit", "offset", "include_ndi"}
         if path == "/v1/changes":
             return {"since", "dataset", "limit", "detail", "cas", "grn", "entity_type", "change", "offset"}
         if re.fullmatch(r"/v1/gras/[^/]+", path):
             return {"include_letter_text"}
+        if path == "/v1/ndi":
+            return {"q", "ingredient", "name", "firm", "ndin", "submitted_from", "submitted_to", "response_from", "response_to", "sort", "limit", "offset"}
         if path == "/v1/state-laws":
             return {"state", "jurisdiction", "cas", "q", "effective_before", "effective_after", "limit", "offset"}
         if path == "/v1/catalysts":
@@ -405,6 +421,9 @@ class H(BaseHTTPRequestHandler):
                 data = store.search(q=qs.get("q"), name=qs.get("name"), cas=qs.get("cas"), grn=qs.get("grn"), dataset=qs.get("dataset"), notifier=qs.get("notifier"),
                                     status=qs.get("status"), date_from=qs.get("date_from"), date_to=qs.get("date_to"), date_field=qs.get("date_field", "decision"),
                                     sort=qs.get("sort", "relevance"), limit=qs.get("limit", 20), offset=qs.get("offset", 0))
+                if str(qs.get("include_ndi", "")).lower() in ("1", "true", "yes"):
+                    data = dict(data)
+                    data["ndi_notifications"] = store.ndi_for_query(q=qs.get("q"), name=qs.get("name"))
             elif m and m.group(3):
                 data = {"documents": store.documents(m.group(1), m.group(2))}
             elif m:
@@ -416,6 +435,9 @@ class H(BaseHTTPRequestHandler):
                 data = store.gras_notice(path.split("/")[3], include_letter_text=qs.get("include_letter_text") in ("1", "true"))
             elif path == "/v1/datasets":
                 data = {"datasets": store.datasets()}
+                ndi_entry = store.ndi_dataset_entry()
+                if ndi_entry:
+                    data["related_datasets"] = [ndi_entry]
             elif path == "/v1/changes":
                 data = store.recent_changes(
                     since=qs.get("since"), dataset=qs.get("dataset"), limit=qs.get("limit", 50),
@@ -431,6 +453,20 @@ class H(BaseHTTPRequestHandler):
                 sid = path.split("/", 3)[3]
                 from urllib.parse import unquote
                 data = store.substance_by_id(unquote(sid))
+            elif path == "/v1/ndi":
+                data = store.ndi_search(
+                    q=qs.get("q"), ingredient=qs.get("ingredient"), name=qs.get("name"), firm=qs.get("firm"), ndin=qs.get("ndin"),
+                    submitted_from=qs.get("submitted_from"), submitted_to=qs.get("submitted_to"),
+                    response_from=qs.get("response_from"), response_to=qs.get("response_to"),
+                    sort=qs.get("sort", "ndin_asc"), limit=qs.get("limit", 50), offset=qs.get("offset", 0),
+                )
+            elif re.fullmatch(r"/v1/ndi/[^/]+", path):
+                from urllib.parse import unquote
+                data = store.ndi_get(unquote(path.split("/", 3)[3]))
+                if data is None:
+                    return self._send(404, {"error": "NDIN %s is not on FDA's NDIN list (content current as of %s). Some NDIN numbers are not listed, and recent notifications may not yet be posted."
+                                            % (unquote(path.split("/", 3)[3]), store.ndi_source_block().get("content_current_as_of_display") or "unknown date"),
+                                            "meta": store.meta()}, headers=hdr)
             elif path == "/v1/state-laws":
                 data = store.state_laws(
                     state=qs.get("state"), jurisdiction=qs.get("jurisdiction"), cas=qs.get("cas"),
@@ -451,6 +487,11 @@ class H(BaseHTTPRequestHandler):
                 if info["tier"] != "bulk":
                     return self._send(403, {"error": "Bulk CSV export is part of the Team plan ($79/mo; see labelclerk.com/billing/plans/).", "meta": store.meta()}, headers=hdr)
                 ds = path.split("/")[3][:-4]
+                if ds == store.NDI_DATASET:
+                    rows = store.ndi_export_rows()
+                    buf = io.StringIO(); buf.write("# " + store.DISCLAIMER + " " + "; ".join(store.ndi_caveats(store.ndi_source_block().get("content_current_as_of_display"))) + "\n")
+                    w = csv.DictWriter(buf, fieldnames=store.NDI_COLS); w.writeheader(); w.writerows(rows)
+                    return self._send(200, buf.getvalue(), "text/csv; charset=utf-8", hdr)
                 rows = store.export_rows(ds)
                 buf = io.StringIO(); buf.write("# " + store.DISCLAIMER + "\n")
                 w = csv.DictWriter(buf, fieldnames=store.SUB_COLS); w.writeheader(); w.writerows(rows)

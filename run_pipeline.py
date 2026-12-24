@@ -8,7 +8,7 @@ from fdaetl import fetch as F
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", nargs="?", default="all", choices=["fetch", "build", "check", "all", "status", "refresh", "letters-fetch", "letters-extract", "webhooks", "state-laws", "alerts"])
+    ap.add_argument("stage", nargs="?", default="all", choices=["fetch", "build", "check", "all", "status", "refresh", "letters-fetch", "letters-extract", "webhooks", "state-laws", "alerts", "ndi"])
     ap.add_argument("--use-cache", action="store_true", help="reuse files already in data/raw (no network)")
     ap.add_argument("--only", nargs="*", help="limit fetch to these sets")
     ap.add_argument("--no-details", action="store_true", help="skip GRAS detail pages")
@@ -38,6 +38,14 @@ def main():
         from fdaetl import state_laws
         res = state_laws.load_into_db()
         print("state-laws:", json.dumps(res))
+        return 0
+    if a.stage == "ndi":
+        import json
+        from fdaetl import ndi
+        if not a.use_cache:
+            ndi.fetch_sources()
+        res = ndi.load_into_db()
+        print("ndi:", json.dumps(res))
         return 0
     if a.stage == "alerts":
         import json
